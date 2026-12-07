@@ -3,6 +3,7 @@ __pycache__/
 .pytest_cache/
 .test_runs/
 runtime/
+runtime_config.json
 release-candidate/
 *.log
 settings.json
@@ -11,5 +12,15 @@ settings.json
 output/
 input/
 models/
+projects/
+logs/
+*.safetensors
+*.gguf
+*.pt
+*.pth
+*.onnx
+*.bin
+*.zip
+dist/
 native_skill/skills/*/
 native_skill/custom_skills/*/
