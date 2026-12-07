@@ -70,45 +70,20 @@ def _snapshot(root, project_id):
         reference_fingerprints=refs)
 
 
-def resolve_model_config(directory, model, mmproj, qwen_source_id="", seed=0):
-    """Bind explicit models, or the selected node in a saved execution snapshot.
-
-    No "first Qwen node" or installed-model fallback is permitted. Source IDs
-    refer to the dedicated director snapshot when present. The legacy video
-    snapshot is read only as a compatibility fallback, never overwritten.
-    """
-    for value, label in ((model, "model"), (mmproj, "mmproj"),
-                         (qwen_source_id, "qwen_source_id")):
-        if not isinstance(value, str):
-            raise ValueError(f"{label} 必须是文本。")
-    model, mmproj, source_id = model.strip(), mmproj.strip(), qwen_source_id.strip()
-    if type(seed) is not int or seed < 0:
-        raise ValueError("seed 必须是非负整数。")
-    config = {"seed": seed}
-    if source_id:
-        snapshot_name = ("director_queue_snapshot.json"
-                         if state_file(directory, "director_queue_snapshot.json").is_file()
-                         else "queue_snapshot.json")
-        snapshot = _read_state(directory, snapshot_name)
-        prompt = snapshot.get("prompt")
-        source = prompt.get(source_id) if isinstance(prompt, dict) else None
-        if not isinstance(source, dict) or source.get("class_type") != qwen_adapter.NODE_ID:
-            raise ValueError("指定的 Qwen 来源节点不在已保存的工作流快照中。")
-        inputs = source.get("inputs")
-        if not isinstance(inputs, dict):
-            raise ValueError("指定 Qwen 节点没有有效的模型配置。")
-        for supplied, field in ((model, "llm_model"), (mmproj, "vision_model")):
-            selected = inputs.get(field)
-            if not isinstance(selected, str) or not selected.strip():
-                raise ValueError("Qwen 来源模型必须是明确的文件名，不能使用未解析连线。")
-            if supplied and supplied != selected.strip():
-                raise ValueError("任务模型与指定 Qwen 来源配置不一致，请重新捕获工作流。")
-            config[field] = selected.strip()
-        config["qwen_source_id"] = source_id
-    else:
-        if not model or not mmproj:
-            raise ValueError("必须明确指定 model 和 mmproj，不能自动选择其他模型。")
-        config.update(llm_model=model, vision_model=mmproj)
+def resolve_model_config(directory, config_json):
+    """Bind a native configuration to the exact confirmed queue snapshot."""
+    raw = json.loads(config_json) if isinstance(config_json, str) else config_json
+    if not isinstance(raw, dict) or not raw.get("llm_model"):
+        raise ValueError("必须提供明确的原生模型配置，重新预览并审核。")
+    config = qwen_adapter.normalize_qwen_config(raw)
+    path = state_file(directory, "director_queue_snapshot.json")
+    if path.is_file():
+        queued = _read_state(directory, path.name)
+        if queued.get("qwen_source_id"):
+            raise ValueError(qwen_adapter.MIGRATION_ERROR)
+        saved = qwen_adapter.normalize_qwen_config(queued.get("qwen_config", {}))
+        if saved != config:
+            raise ValueError("任务模型配置与已确认快照不同，请重新预览并审核。")
     return config
 
 
@@ -127,19 +102,20 @@ def _atomic_json(path, value):
         temporary.unlink(missing_ok=True)
 
 
-def run_director_task(root, project_id, model="", mmproj="", seed=0, max_tokens=8192,
-                      qwen_source_id="", adapter_factory=None, expected_input_fingerprint="",
-                      director_prompt_id="", think_mode=False, reasoning_effort="medium"):
+def run_director_task(root, project_id, config_json, *, clip=None, adapter_factory=None,
+                      expected_input_fingerprint="", director_prompt_id="",
+                      unload_after_inference=True):
     """Scope every lifecycle update to the actual queued task, not a newer job."""
     def phase(value):
         _update_job(root, project_id, director_prompt_id, "running", value)
 
     try:
         phase("preparing")
-        result = _run_director_task(
-            root, project_id, model, mmproj, seed, max_tokens, qwen_source_id,
-            adapter_factory, expected_input_fingerprint, phase, director_prompt_id,
-            think_mode, reasoning_effort)
+        with qwen_adapter.unload_clip_after_inference(clip, unload_after_inference):
+            result = _run_director_task(
+                root, project_id, config_json, clip=clip, adapter_factory=adapter_factory,
+                expected_input_fingerprint=expected_input_fingerprint,
+                on_phase=phase, director_prompt_id=director_prompt_id)
     except BaseException as exc:
         interrupted = isinstance(exc, (KeyboardInterrupt, InterruptedError)) or (
             type(exc).__name__ == "InterruptProcessingException")
@@ -182,22 +158,14 @@ def _update_job(root, project_id, prompt_id, status, phase, **details):
             LOGGER.debug("Director progress notification unavailable.", exc_info=True)
 
 
-def _run_director_task(root, project_id, model="", mmproj="", seed=0, max_tokens=8192,
-                       qwen_source_id="", adapter_factory=None, expected_input_fingerprint="",
-                       on_phase=None, director_prompt_id="", think_mode=False,
-                       reasoning_effort="medium"):
+def _run_director_task(root, project_id, config_json, *, clip=None, adapter_factory=None,
+                       expected_input_fingerprint="", on_phase=None, director_prompt_id=""):
     """Generate one immutable draft, checking asynchronous edits before commit.
 
     A conflicting result is retained separately with ``status=stale`` and the
     previous director_draft.json is not touched. A successful task only saves a
     draft: approvals, prompts and video jobs remain unchanged.
     """
-    if type(max_tokens) is not int or not 0 < max_tokens <= 32768:
-        raise ValueError("max_tokens 必须是 1 到 32768 之间的整数。")
-    if type(think_mode) is not bool:
-        raise ValueError("think_mode 必须是布尔值。")
-    if reasoning_effort not in {"low", "medium", "xhigh"}:
-        raise ValueError("reasoning_effort 不受支持。")
     directory = project_path(root, project_id)
     draft_path = state_file(directory, "director_draft.json")
     with LOCK:
@@ -207,20 +175,11 @@ def _run_director_task(root, project_id, model="", mmproj="", seed=0, max_tokens
         snapshot = _snapshot(root, project_id)
         if expected_input_fingerprint and snapshot["input_fingerprint"] != expected_input_fingerprint:
             raise ValueError("排队期间项目输入已变化；未运行模型，请重新预览并确认。")
-        config = resolve_model_config(directory, model, mmproj, qwen_source_id, seed)
+        config = resolve_model_config(directory, config_json)
         base_model_config = copy.deepcopy(
             read_plan(root, project_id).get("director_base_qwen_config"))
         old_draft_digest = _file_digest(draft_path)
-    adapter_factory = adapter_factory or qwen_adapter.QwenAdapter.from_registered
-    model_config = {
-        **config, "max_tokens": max_tokens,
-        "think_mode": think_mode, "reasoning_effort": reasoning_effort,
-    }
-    adapter_config = dict(config)
-    if think_mode:
-        adapter_config["think_mode"] = True
-    if reasoning_effort != "medium":
-        adapter_config["reasoning_effort"] = reasoning_effort
+    model_config = copy.deepcopy(config)
     started = time.monotonic()
     runtime = {"started_at": datetime.now(timezone.utc).isoformat(), "calls": []}
     captured_attempts = []
@@ -242,16 +201,14 @@ def _run_director_task(root, project_id, model="", mmproj="", seed=0, max_tokens
             })
 
     try:
-        adapter = adapter_factory(adapter_config)
+        adapter = (adapter_factory(config) if adapter_factory
+                   else qwen_adapter.QwenAdapter.create(config, clip=clip))
         adapter.on_phase = on_phase
-        for name in ("model", "mmproj", "context_size", "seed", "reasoning_effort"):
-            value = getattr(adapter, name, None)
-            if value is not None:
-                runtime[name] = str(value) if isinstance(value, Path) else value
+        runtime["model_config"] = copy.deepcopy(config)
         draft = ai_director.generate_director_draft(
             snapshot, complete, model_config=model_config,
-            max_output_tokens=max_tokens, on_phase=on_phase,
-            enable_thinking=think_mode)
+            max_output_tokens=config["max_tokens"], on_phase=on_phase,
+            enable_thinking=config["think_mode"])
     except BaseException as exc:
         # A diagnostic must not replace the old draft, nor consume cancellation.
         runtime["elapsed_seconds"] = time.monotonic()-started
@@ -284,8 +241,7 @@ def _run_director_task(root, project_id, model="", mmproj="", seed=0, max_tokens
                     "director_job", {}).get("prompt_id") != director_prompt_id):
                 raise ValueError("导演任务已被更新任务替代。")
             current = _snapshot(root, project_id)
-            current_config = resolve_model_config(
-                directory, model, mmproj, qwen_source_id, seed)
+            current_config = resolve_model_config(directory, config_json)
             if (current["source_fingerprint"] != snapshot["source_fingerprint"]
                     or current["input_fingerprint"] != snapshot["input_fingerprint"]
                     or current_config != config):
@@ -319,17 +275,13 @@ class DirectorTask:
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {
+            "clip": ("CLIP",),
             "project_id": ("STRING", {"default": ""}),
-            "model": ("STRING", {"default": ""}),
-            "mmproj": ("STRING", {"default": ""}),
-            "seed": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff}),
-            "max_tokens": ("INT", {"default": 8192, "min": 1, "max": 32768}),
+            "config_json": ("STRING", {"default": ""}),
         }, "optional": {
-            "qwen_source_id": ("STRING", {"default": ""}),
+            "unload_after_inference": ("BOOLEAN", {"default": True}),
             "expected_input_fingerprint": ("STRING", {"default": ""}),
             "director_prompt_id": ("STRING", {"default": ""}),
-            "think_mode": ("BOOLEAN", {"default": False}),
-            "reasoning_effort": (["low", "medium", "xhigh"], {"default": "medium"}),
         }}
 
     RETURN_TYPES = ("STRING",)
@@ -342,18 +294,15 @@ class DirectorTask:
     def IS_CHANGED(cls, **kwargs):
         return float("nan")
 
-    def plan(self, project_id, model, mmproj, seed=0, max_tokens=8192,
-             qwen_source_id="", expected_input_fingerprint="", director_prompt_id="",
-             think_mode=False, reasoning_effort="medium"):
+    def plan(self, clip, project_id, config_json, unload_after_inference=True,
+             expected_input_fingerprint="", director_prompt_id=""):
         from .nodes import data_root
         kwargs = {
+            "unload_after_inference": unload_after_inference,
             "expected_input_fingerprint": expected_input_fingerprint,
             "director_prompt_id": director_prompt_id,
         }
-        if think_mode or reasoning_effort != "medium":
-            kwargs.update(think_mode=think_mode, reasoning_effort=reasoning_effort)
         status = run_director_task(
-            data_root(), project_id, model, mmproj, seed, max_tokens,
-            qwen_source_id, **kwargs)
+            data_root(), project_id, config_json, clip=clip, **kwargs)
         text = json.dumps(status, ensure_ascii=False, sort_keys=True)
         return {"ui": {"text": [text]}, "result": (text,)}

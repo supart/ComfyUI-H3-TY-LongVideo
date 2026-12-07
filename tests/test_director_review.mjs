@@ -7,16 +7,21 @@ const source = await readFile(new URL("../web/director_review.js", import.meta.u
 const {qwenCandidates, selectedQwenId, directorNeedsApproval, directorUpdateAction, directorJobText, videoPromptBindings} =
   await import(`data:text/javascript,${encodeURIComponent(source)}`);
 const graph = {
-  "7": {class_type: "QwenH3PromptLocal", _meta: {title: "Selected Qwen"}},
+  "7": {class_type: "TY_H3LVNativeSkillPrompt", _meta: {title: "Selected Qwen"}},
   "8": {class_type: "TextBox", inputs: {}},
   "9": {class_type: "MiniMaxH3ReferenceToVideo", inputs: {prompt: ["7", 0]}},
 };
+
+test("old GGUF nodes cannot be selected for a native director binding", () => {
+  assert.deepEqual(qwenCandidates({old: {class_type: "QwenH3PromptLocal"}}), []);
+  assert.throws(() => videoPromptBindings({old: {class_type: "QwenH3PromptLocal"}}), /迁移/);
+});
 
 test("bind the actual Qwen node, never silently select one of multiple candidates", () => {
   assert.deepEqual(qwenCandidates(graph), [{id: "7", title: "Selected Qwen"}]);
   assert.equal(selectedQwenId(graph), "7");
   assert.equal(selectedQwenId(graph, "old-missing-node"), "");
-  const multiple = {...graph, "11": {class_type: "QwenH3PromptLocal"}};
+  const multiple = {...graph, "11": {class_type: "TY_H3LVNativeSkillPrompt"}};
   assert.equal(selectedQwenId(multiple), "");
   assert.equal(selectedQwenId(multiple, "11"), "11");
   assert.throws(() => videoPromptBindings(multiple), /明确选择/);
@@ -297,22 +302,22 @@ test("storyboard preview carries the owner node's LongVideo Qwen controls", asyn
   const qwenWidgets = [
     {name: "skill", value: "long_video_director"},
     {name: "duration", value: 10},
-    {name: "llm_model", value: "Qwen3.8-27B-UD-Q4_K_M.gguf"},
-    {name: "vision_model", value: "mmproj-F16.gguf"},
+    {name: "llm_model", value: "qwen3.8_27b_w4a8.safetensors"},
+    {name: "clip_type", value: "stable_diffusion"},
     {name: "think_mode", value: true},
-    {name: "reasoning_effort", value: "xhigh"},
+    {name: "mtp", value: "off"},
     {name: "seed", value: 42},
     {name: "max_tokens", value: 4096},
-    {name: "video_sample_frames_per_sec", value: 3},
-    {name: "force_unload_model", value: false},
+    {name: "temperature", value: 0.8},
   ];
   const h = await storyboardHarness({qwenWidgets});
   const preview = h.requests.find(item => item.path.endsWith("/director/preview"));
   assert.deepEqual(preview.body.qwen_config, {
-    skill: "long_video_director", duration: 10,
-    llm_model: "Qwen3.8-27B-UD-Q4_K_M.gguf", vision_model: "mmproj-F16.gguf",
-    think_mode: true, reasoning_effort: "xhigh", seed: 42, max_tokens: 4096,
-    video_sample_frames_per_sec: 3, force_unload_model: false,
+    backend: "native", native_contract: 1, skill: "long_video_director", duration: 10,
+    llm_model: "qwen3.8_27b_w4a8.safetensors", clip_type: "stable_diffusion", device: "default",
+    think_mode: true, seed: 42, max_tokens: 4096, mtp: "off", unload_after_inference: true,
+    sampling_mode: {sampling_mode: "on", temperature: 0.8, top_k: 64, top_p: 0.95,
+      min_p: 0.05, repetition_penalty: 1.05, presence_penalty: 0, seed: 42},
   });
 });
 

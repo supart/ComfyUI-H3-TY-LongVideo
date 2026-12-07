@@ -110,6 +110,19 @@
   width: 100%; color: #b8c5d5; font-size: 12px; font-variant-numeric: tabular-nums;
 }
 .ty-h3lv-source-preview-status.is-error { color: #ffb5b5; }
+.ty-h3lv-paired {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: minmax(0, 1fr) auto;
+  gap: 4px; width: 100%; min-width: 0; height: 100%; color: #e0e6ed; background: #101419;
+}
+.ty-h3lv-paired[hidden], .ty-h3lv-paired [hidden] { display: none; }
+.ty-h3lv-angle { position: relative; min-width: 0; min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); }
+.ty-h3lv-angle > span { padding: 3px 6px; font-size: 12px; }
+.ty-h3lv-angle > video { width: 100%; height: 100%; min-height: 0; object-fit: contain; background: #000; }
+.ty-h3lv-angle > small { position: absolute; bottom: 5px; left: 4px; color: #ffb5b5; }
+.ty-h3lv-source-preview .ty-h3lv-paired { height: min(43vh, 405px); }
+.ty-h3lv-pair-controls { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; padding: 3px 6px; }
+.ty-h3lv-pair-controls input { flex: 1; min-width: 0; }
+.ty-h3lv-pair-controls span { font: 11px monospace; white-space: nowrap; }
 .ty-h3lv-node-video {
   position: relative; width: 100%; height: 100%; min-width: 0; max-height: 300px;
   overflow: hidden; border-radius: 6px; background: #000;

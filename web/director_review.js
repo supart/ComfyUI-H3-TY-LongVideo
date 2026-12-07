@@ -1,8 +1,8 @@
 // Pure review helpers; no model calls, DOM writes, or queue submission.
 export function qwenCandidates(prompt) {
   return Object.entries(prompt || {})
-    .filter(([, node]) => node.class_type === "QwenH3PromptLocal")
-    .map(([id, node]) => ({id, title: node._meta?.title || "Qwen H3 Prompt (Local)"}));
+    .filter(([, node]) => node.class_type === "TY_H3LVNativeSkillPrompt")
+    .map(([id, node]) => ({id, title: node._meta?.title || "TY Qwen Skill · 原生提示词"}));
 }
 
 export function selectedQwenId(prompt, selected = "") {
@@ -27,7 +27,7 @@ export function directorUpdateAction(previous, current, hasEdits) {
 
 export function videoPromptBindings(prompt, selected = "") {
   const qwenId = selectedQwenId(prompt, selected);
-  if (!qwenId) throw new Error("请在导演审核面板明确选择当前工作流的 Qwen 节点。");
+  if (!qwenId) throw new Error("请明确选择原生 TY Qwen Skill 节点；旧 GGUF 工作流请先迁移。");
   const h3 = Object.entries(prompt || {})
     .filter(([, node]) => node.class_type === "MiniMaxH3ReferenceToVideo");
   if (h3.length !== 1) {

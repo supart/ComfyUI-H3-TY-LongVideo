@@ -191,7 +191,7 @@ def register_routes():
             plan = read_plan(root, pid)
             if int(payload.get("revision", -1)) != plan["revision"]:
                 raise ValueError("方案已被另一个窗口修改，请刷新。")
-            if plan.get("project_kind") == "shot_planner" and pid in controller.TASKS:
+            if plan.get("project_kind") in {"shot_planner", "paired_video_segmenter"} and pid in controller.TASKS:
                 raise ValueError("请等待生成或合成停止后再保存切点。")
             before = json.dumps(plan, ensure_ascii=False, indent=2)
             old_revision = plan["revision"]
@@ -200,7 +200,7 @@ def register_routes():
                              payload.get("reference_default_count", UNSET),
                              payload.get("reference_defaults", UNSET))
             rebuild_speech_timeline(plan["segments"], transcript, plan["sample_rate"])
-            if plan.get("project_kind") == "shot_planner":
+            if plan.get("project_kind") in {"shot_planner", "paired_video_segmenter"}:
                 backup = project_path(root, pid) / "state" / f"segments.before-edit-r{old_revision}.json"
                 if not backup.exists():
                     temporary = backup.with_suffix(".json.tmp")

@@ -88,6 +88,19 @@ class CoreTests(unittest.TestCase):
             executable.write_bytes(b"stub")
             self.assertEqual(controller.media_tool("ffmpeg"), str(executable))
 
+    def test_media_tool_finds_portable_package_ffmpeg_sibling(self):
+        executable_name = "ffprobe.exe" if os.name == "nt" else "ffprobe"
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / "ComfyUI" / "custom_nodes" / "ComfyUI-H3-TY-LongVideo"
+            package.mkdir(parents=True)
+            executable = Path(directory) / "ffmpeg" / "bin" / executable_name
+            executable.parent.mkdir(parents=True)
+            executable.write_bytes(b"stub")
+            with patch.object(controller, "__file__", str(package / "controller.py")), \
+                 patch.object(controller.shutil, "which", return_value=None), \
+                 patch.dict(os.environ, {"FFPROBE_PATH": ""}, clear=False):
+                self.assertEqual(controller.media_tool("ffprobe"), str(executable))
+
     def test_shot_planner_video_metadata_requires_audio_and_preserves_source_properties(self):
         data = {"streams": [
             {"codec_type": "video", "width": 408, "height": 720, "avg_frame_rate": "24/1",
@@ -202,7 +215,7 @@ class CoreTests(unittest.TestCase):
         self.assertNotIn("确认分镜并批量生成", script)
         self.assertNotIn("分镜待确认", script)
         self.assertIn('const runButton = actionButton(controls, "▶ 批量生成"', script)
-        self.assertIn('const ownerNodeTypes = new Set(["TY_H3LVUnified", "TY_ShotPlanner"])', script)
+        self.assertIn('const ownerNodeTypes = new Set(["TY_H3LVUnified", "TY_ShotPlanner", "TY_DualVideoSegmenter"])', script)
         self.assertIn('shotPlanner ? "保存并开始批量" : "▶ 批量生成"', script)
         self.assertIn('directorSection.hidden = shotPlanner', script)
         self.assertIn('async function uploadSourceVideo(owner,', script)
@@ -248,7 +261,8 @@ class CoreTests(unittest.TestCase):
         self.assertIs(nodes.NODE_CLASS_MAPPINGS["TY_H3LVUnified"], nodes.Unified)
         self.assertIs(nodes.NODE_CLASS_MAPPINGS["TY_ShotPlanner"], nodes.ShotPlanner)
         self.assertEqual(set(nodes.NODE_CLASS_MAPPINGS), {
-            "TY_H3LVUnified", "TY_ShotPlanner", "TY_H3LVDirectorTask"})
+            "TY_H3LVUnified", "TY_ShotPlanner", "TY_DualVideoSegmenter", "TY_H3LVDirectorTask",
+            "TY_H3LVNativeSkillPrompt", "TY_H3LVPromptTask"})
         self.assertEqual(nodes.NODE_DISPLAY_NAME_MAPPINGS["TY_H3LVUnified"],
                          "TY H3 长视频 · 音频分析与顺序生成")
         self.assertEqual(nodes.NODE_DISPLAY_NAME_MAPPINGS["TY_H3LVDirectorTask"],
@@ -267,6 +281,7 @@ class CoreTests(unittest.TestCase):
         self.assertNotIn("edit_frames", nodes.LoadSegment.RETURN_NAMES)
         self.assertNotIn("fps", nodes.LoadSegment.RETURN_NAMES)
         required = nodes.Unified.INPUT_TYPES()["required"]
+        self.assertTrue(required["unload_after_inference"][1]["default"])
         self.assertIn("audio", required)
         self.assertIn("camera_activity", required)
         self.assertIn("widest_framing", required)
@@ -1744,7 +1759,7 @@ class ReferenceImageTests(unittest.TestCase):
 
 
 class ControllerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_external_qwen_motion_violation_rejects_segment_and_stops_batch(self):
+    async def test_legacy_gguf_snapshot_is_rejected_before_queue_submission(self):
         with tempfile.TemporaryDirectory() as d:
             plan = sample_plan()
             plan.update(mode="speaking", approved=True)
@@ -1801,12 +1816,11 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
                               return_value={"seconds": 0}):
                 await controller.execute_project(d, plan["id"], server)
             result = core.read_plan(d, plan["id"])
-            job = result["segments"][0]["job"]
-            self.assertEqual(indices, [0])
+            self.assertEqual(indices, [])
             self.assertEqual(result["run_status"], "failed")
-            self.assertEqual(job["status"], "failed")
-            self.assertEqual(job["motion_audit"]["status"], "blocked")
-            self.assertNotIn("video", job)
+            self.assertIn("GGUF", result["error"])
+            self.assertIn("原生", result["error"])
+            self.assertNotIn("job", result["segments"][0])
             self.assertNotIn("job", result["segments"][1])
 
     async def test_serial_queue_and_completion(self):

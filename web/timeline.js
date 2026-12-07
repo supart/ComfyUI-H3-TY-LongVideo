@@ -165,7 +165,7 @@ export function createTimeline(canvas, getState, onSelect, onMove, onCommit, loa
     if (key === detailKey) return;
     detailKey = key; detail = null; clearTimeout(timer); controller?.abort();
     if (!loadDetail) { detailStatus = ""; return; }
-    const limit = plan.project_kind === "shot_planner" ? 15 : plan.max_seconds;
+    const limit = ["shot_planner", "paired_video_segmenter"].includes(plan.project_kind) ? 15 : plan.max_seconds;
     detailStatus = view.span <= limit+1e-6 ? "局部波形加载中…" : "全曲概览 · 继续放大可查看精细波形";
     if (!loadDetail || view.span > limit+1e-6) return;
     const start = view.start, end = Math.min(plan.duration, start+view.span);

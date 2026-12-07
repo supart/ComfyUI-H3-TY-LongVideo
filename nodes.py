@@ -18,6 +18,8 @@ from . import qwen_adapter
 from .core import (audio_file, brief_text, decorate, fingerprint, inside, project_path, read_plan,
                    resolve_reference_images, segmentation, validate_segment_prompt, write_plan)
 from .director_task import DirectorTask
+from .native_skill import TYH3LVNativeSkillPrompt
+from .native_prompt_task import NativePromptTask
 
 
 HDEMUCS_MODEL_URL = "https://download.pytorch.org/torchaudio/models/hdemucs_high_trained.pt"
@@ -241,13 +243,13 @@ def _ratio(value):
         return 0.0
 
 
-def parse_source_video_metadata(data):
+def parse_source_video_metadata(data, require_audio=True):
     streams = list(data.get("streams") or [])
     video = next((item for item in streams if item.get("codec_type") == "video"), None)
     audio = next((item for item in streams if item.get("codec_type") == "audio"), None)
     if not video:
         raise ValueError("源文件没有视频轨道。")
-    if not audio:
+    if require_audio and not audio:
         raise ValueError("源视频没有音轨，TY Shot Planner 需要带声音的视频。")
     duration = float(video.get("duration") or (data.get("format") or {}).get("duration") or 0)
     width, height = int(video.get("width") or 0), int(video.get("height") or 0)
@@ -255,11 +257,11 @@ def parse_source_video_metadata(data):
     if duration <= 0 or width <= 0 or height <= 0 or fps <= 0:
         raise ValueError("无法读取源视频的时长、尺寸或帧率。")
     return {"width": width, "height": height, "source_fps": fps, "duration": duration,
-            "audio_sample_rate": int(audio.get("sample_rate") or 0),
-            "audio_channels": int(audio.get("channels") or 0)}
+            "audio_sample_rate": int((audio or {}).get("sample_rate") or 0),
+            "audio_channels": int((audio or {}).get("channels") or 0)}
 
 
-def probe_source_video(path):
+def probe_source_video(path, require_audio=True):
     from .controller import command, media_tool
     ffprobe = media_tool("ffprobe")
     if not ffprobe:
@@ -267,7 +269,7 @@ def probe_source_video(path):
     data = json.loads(command([ffprobe, "-v", "error", "-show_entries",
         "stream=codec_type,width,height,r_frame_rate,avg_frame_rate,duration,sample_rate,channels:format=duration",
         "-of", "json", str(path)]))
-    return parse_source_video_metadata(data)
+    return parse_source_video_metadata(data, require_audio)
 
 
 def align_audio_length(audio, samples):
@@ -322,16 +324,23 @@ def pad_video_frames(frames, total):
         [frames, frames[-1:].expand(total - frames.shape[0], -1, -1, -1)], 0)
 
 
-def decode_segment_frames(path, start_frame, edit_frames, width, height):
+def decode_segment_frames(path, start_frame, edit_frames, width, height, *, timeline=False):
     import numpy as np
     import torch
     from .controller import media_tool
     ffmpeg = media_tool("ffmpeg")
     if not ffmpeg:
         raise ValueError("未找到 FFmpeg，请配置已有 FFmpeg 到 PATH。")
+    seek = start_frame / 24
+    filters = "fps=24:round=near,"
+    if timeline:
+        # Preserve the global 24 fps grid across cuts, including different input frame rates.
+        seek = max(0, seek - 1)
+        filters += f"trim=start_pts={start_frame},setpts=PTS-STARTPTS,"
     result = subprocess.run(
-        [ffmpeg, "-v", "error", "-ss", f"{start_frame / 24:.9f}", "-i", str(path),
-         "-vf", f"fps=24:round=near,scale={int(width)}:{int(height)}:flags=lanczos",
+        [ffmpeg, "-v", "error", *(["-copyts", "-start_at_zero"] if timeline else []),
+         "-ss", f"{seek:.9f}", "-i", str(path),
+         "-vf", filters + f"scale={int(width)}:{int(height)}:flags=lanczos",
          "-frames:v", str(int(edit_frames)), "-an", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
@@ -576,8 +585,6 @@ def _load_segment(project_id, segment_index, default_performer_image=None,
                   default_background_image=None, default_image_3=None,
                   default_image_4=None, default_image_5=None, default_image_6=None,
                   include_images=True, prompt_override=None):
-    import numpy as np
-    import soundfile as sf
     if not str(project_id).strip():
         raise ValueError("尚未分析音频。请先运行 H3 音频分析节点并确认分段。")
     plan = read_plan(data_root(), project_id)
@@ -603,6 +610,18 @@ def _load_segment(project_id, segment_index, default_performer_image=None,
             if image is None:
                 image = _empty_image()
             images.append(image)
+    outputs = _segment_audio(directory, row)
+    text = prompt_override if prompt_override is not None else (
+        effective_segment_brief(data_root(), plan, row)
+        if plan.get("planning_method", "rules") == "qwen" else brief_text(row))
+    result = (*outputs, text, row["generation_frames"],
+              f"TYH3LongVideo/projects/{project_id}/takes/seg_{segment_index:04d}")
+    return result + tuple(images) if include_images else result
+
+
+def _segment_audio(directory, row):
+    import numpy as np
+    import soundfile as sf
     outputs = []
     for name in ("source.wav", "vocals.wav"):
         audio, sr = sf.read(audio_file(directory, name), start=row["start_sample"], stop=row["end_sample"], dtype="float32", always_2d=True)
@@ -610,12 +629,7 @@ def _load_segment(project_id, segment_index, default_performer_image=None,
         audio = np.pad(audio, ((0, max(0, target-len(audio))), (0, 0)))
         import torch
         outputs.append({"waveform": torch.from_numpy(audio.T.copy()).unsqueeze(0), "sample_rate": sr})
-    text = prompt_override if prompt_override is not None else (
-        effective_segment_brief(data_root(), plan, row)
-        if plan.get("planning_method", "rules") == "qwen" else brief_text(row))
-    result = (*outputs, text, row["generation_frames"],
-              f"TYH3LongVideo/projects/{project_id}/takes/seg_{segment_index:04d}")
-    return result + tuple(images) if include_images else result
+    return outputs
 
 
 class Unified:
@@ -627,23 +641,25 @@ class Unified:
         required.update(project_id=("STRING", {"default": ""}),
                         segment_index=("INT", {"default": 0, "min": 0, "max": 10000}))
         required.update({
-            # These fields are appended after the legacy inputs so old saved
-            # workflows keep their widget positions and receive defaults.
             "skill": (["long_video_director"], {"default": "long_video_director"}),
             "duration": ("FLOAT", {"default": 10.0, "min": 1.0, "max": 60.0, "step": 0.1}),
-            "llm_model": (list(qwen_adapter.model_options(False)), {
-                "default": qwen_adapter.default_model_name(False),
+            "llm_model": (list(qwen_adapter.model_options()), {
+                "default": qwen_adapter.default_model_name(),
             }),
-            "vision_model": (list(qwen_adapter.model_options(True)), {
-                "default": qwen_adapter.default_model_name(True),
-            }),
+            "clip_type": (["stable_diffusion"], {"default": "stable_diffusion"}),
+            "device": (["default", "cpu"], {"default": "default"}),
             "think_mode": ("BOOLEAN", {"default": False}),
-            "reasoning_effort": (["low", "medium", "xhigh"], {"default": "medium"}),
+            "unload_after_inference": ("BOOLEAN", {"default": True}),
             "seed": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff}),
             "max_tokens": ("INT", {"default": 8192, "min": 256, "max": 8192, "step": 128}),
-            "video_sample_frames_per_sec": (
-                "INT", {"default": 2, "min": 1, "max": 8, "step": 1}),
-            "force_unload_model": ("BOOLEAN", {"default": True}),
+            "mtp": (["auto", "off", "2", "3", "4", "5", "tree2s1", "tree2s2", "tree3s1", "tree4s1m8"], {"default": "auto"}),
+            "sampling": (["on", "off"], {"default": "on"}),
+            "temperature": ("FLOAT", {"default": 0.7, "min": 0.01, "max": 2.0}),
+            "top_k": ("INT", {"default": 64, "min": 0, "max": 1000}),
+            "top_p": ("FLOAT", {"default": 0.95, "min": 0.0, "max": 1.0}),
+            "min_p": ("FLOAT", {"default": 0.05, "min": 0.0, "max": 1.0}),
+            "repetition_penalty": ("FLOAT", {"default": 1.05, "min": 0.0, "max": 5.0}),
+            "presence_penalty": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 5.0}),
         })
         optional = dict(analyze.get("optional", {}))
         optional.update({
@@ -685,27 +701,29 @@ class Unified:
                 asr_device="auto", camera_activity="auto", widest_framing="medium close-up",
                 director_mode="本地规则", project_id="", segment_index=0,
                 skill="long_video_director", duration=10.0, llm_model="",
-                vision_model="", think_mode=False, reasoning_effort="medium", seed=0,
-                 max_tokens=8192, video_sample_frames_per_sec=2,
-                 force_unload_model=True, vocals=None, default_performer_image=None,
+                clip_type="stable_diffusion", device="default", think_mode=False, seed=0,
+                unload_after_inference=True, max_tokens=8192, mtp="auto", sampling="on", temperature=0.7,
+                top_k=64, top_p=0.95, min_p=0.05, repetition_penalty=1.05,
+                presence_penalty=0.0, vocals=None, default_performer_image=None,
                  default_background_image=None, default_image_3=None,
                  default_image_4=None, default_image_5=None, default_image_6=None):
         if not str(llm_model).strip():
-            llm_model = qwen_adapter.default_model_name(False)
-        if not str(vision_model).strip():
-            vision_model = qwen_adapter.default_model_name(True)
-        qwen_config = {
+            llm_model = qwen_adapter.default_model_name()
+        qwen_config = qwen_adapter.normalize_qwen_config({
+            "backend": "native", "native_contract": 1,
             "skill": skill,
             "duration": float(duration),
             "llm_model": str(llm_model),
-            "vision_model": str(vision_model),
+            "clip_type": clip_type, "device": device,
             "think_mode": bool(think_mode),
-            "reasoning_effort": reasoning_effort,
             "seed": int(seed),
             "max_tokens": int(max_tokens),
-            "video_sample_frames_per_sec": int(video_sample_frames_per_sec),
-            "force_unload_model": bool(force_unload_model),
-        }
+            "mtp": mtp,
+            "sampling_mode": {"sampling_mode": sampling, "temperature": temperature,
+                              "top_k": top_k, "top_p": top_p, "min_p": min_p,
+                              "repetition_penalty": repetition_penalty,
+                              "presence_penalty": presence_penalty, "seed": int(seed)},
+        })
         if str(project_id).strip():
             try:
                 plan = read_plan(data_root(), project_id)
@@ -768,21 +786,26 @@ def load_shot_segment(project_id, segment_index, fallbacks, fixed_prompt=None):
     frames = pad_video_frames(frames, int(row["generation_frames"]))
     images = values[5:11]
     refs, ref_names = _shot_reference_outputs(plan, row, directory, images, fallbacks)
-    shot = {
+    shot = _bfs_shot(plan, row, start_frame, end_frame, frames, refs, ref_names, values[2], values[0])
+    return tuple(values) + (shot,)
+
+
+def _bfs_shot(plan, row, start_frame, end_frame, frames, refs, ref_names, prompt, audio):
+    height, width = frames.shape[1:3]
+    return {
         "index": int(row["index"]), "count": len(plan["segments"]),
-        "start": start_frame, "end": end_frame, "length": edit_frames,
+        "start": start_frame, "end": end_frame, "length": end_frame - start_frame,
         "gen_length": int(row["generation_frames"]), "head": 0, "fps": 24,
         "cut_before": int(row["index"]) > 0, "width": width, "height": height,
         "frames": frames, "refs": refs, "ref": (refs + [None])[0],
         "ref2": (refs + [None, None])[1], "ref_names": ref_names,
-        "prompt": values[2], "audio": values[0],
+        "prompt": prompt, "audio": audio,
         "crop": None, "full_frames": None, "mask_src": None,
         "inpaint": False, "inpaint_strength": 1.0, "paste": False, "paste_text": "",
         "color_guide": False, "color_guide_marks": [],
         "chain": "off", "queue": False, "run_mode": "ty-shot-planner",
         "prev_length": 0, "history": None, "history_src": None, "head_frames": None,
     }
-    return tuple(values) + (shot,)
 
 
 class ShotPlanner:
@@ -860,6 +883,90 @@ class ShotPlanner:
                 "result": (audio, audio, "", 0, "", *(_image_or_empty(value) for value in fallbacks), {})}
 
 
+class DualVideoSegmenter:
+    @classmethod
+    def INPUT_TYPES(cls):
+        settings = ShotPlanner.INPUT_TYPES()["required"]
+        videos = [""] + [name for name in settings["source_video"][0] if name]
+        return {"required": {
+            "source_video": (videos, {"default": ""}),
+            "target_video": (videos, {"default": ""}),
+            **{key: settings[key] for key in ("mode", "max_seconds", "target_seconds",
+                                               "generation_megapixels", "project_id", "segment_index")},
+        }, "optional": {"fixed_prompt": ("STRING", {"default": "", "multiline": True})}}
+
+    RETURN_TYPES = ("IMAGE", "IMAGE", "INT", "INT", "BFS_SHOT", "AUDIO", "AUDIO", "STRING", "STRING")
+    RETURN_NAMES = ("source_frames", "target_frames", "segment_count", "generation_frames", "shot",
+                    "original_audio_padded", "vocals_padded", "segment_prompt", "filename_prefix")
+    FUNCTION = "process"
+    CATEGORY = ShotPlanner.CATEGORY
+    OUTPUT_NODE = True
+
+    @classmethod
+    def IS_CHANGED(cls, project_id="", **kwargs):
+        if not project_id or project_id == "@analyze":
+            return float("nan")
+        return LoadSegment.IS_CHANGED(project_id, kwargs.get("segment_index", 0))
+
+    def process(self, source_video, target_video, mode, max_seconds, target_seconds,
+                generation_megapixels, project_id="", segment_index=0, fixed_prompt=""):
+        root = data_root()
+        if project_id == "@analyze":
+            from comfy_execution.graph import ExecutionBlocker
+            paths = [source_video_path(name) for name in (source_video, target_video)]
+            original = probe_source_video(paths[0])
+            target = probe_source_video(paths[1], require_audio=False)
+            if abs(original["duration"] - target["duration"]) > 1/24 + 1e-6:
+                raise ValueError(f"两段视频时长相差超过一帧（24 fps）："
+                                 f'{original["duration"]:.6f}s / {target["duration"]:.6f}s。')
+            analyzed = Analyze().analyze(audio_from_video(paths[0], original["duration"]),
+                                         mode, max_seconds, target_seconds, "", "")
+            plan = read_plan(root, analyzed["result"][0])
+            directory = project_path(root, plan["id"])
+            (directory / "source").mkdir(exist_ok=True)
+            for key, path in zip(("source_video", "target_video"), paths):
+                stored = directory / "source" / (key + path.suffix.lower())
+                shutil.copy2(path, stored)
+                plan[key] = stored.relative_to(directory).as_posix()
+            plan.update(project_kind="paired_video_segmenter", source_video_input=source_video,
+                        target_video_input=target_video, source_video_metadata=original,
+                        target_video_metadata=target, planning_method="rules", fps=24)
+            write_plan(root, plan)
+            return {"ui": analyzed["ui"], "result": (ExecutionBlocker(None),) * len(self.RETURN_TYPES)}
+
+        if not project_id:
+            raise ValueError("请先上传两段视频，点击「分析并分段」，然后保存并确认切点。")
+        plan = read_plan(root, project_id)
+        if (plan.get("project_kind") != "paired_video_segmenter" or
+                (source_video, target_video) != (plan.get("source_video_input"), plan.get("target_video_input"))):
+            raise ValueError("已选视频与分段项目不一致，请重新分析。")
+        if not plan.get("approved"):
+            raise ValueError("请先在分段审核中保存并确认切点。")
+        count = len(plan["segments"])
+        if not 0 <= segment_index < count:
+            raise ValueError(f"分段编号超出范围：应为 0 到 {count-1}。")
+        row = plan["segments"][segment_index]
+        start, end = segment_frame_range(row, plan["sample_rate"])
+        total = int(row["generation_frames"])
+        original = plan["source_video_metadata"]
+        size = generation_size(original["width"], original["height"], generation_megapixels)
+        directory = project_path(root, project_id)
+        batches = []
+        for key in ("source_video", "target_video"):
+            path = inside(directory, directory / plan[key])
+            # A tolerated one-frame difference can leave the final cut beyond the second video.
+            last = max(0, round(plan[key + "_metadata"]["duration"] * 24) - 1)
+            frames = decode_segment_frames(path, min(start, last), end-start, *size, timeline=True)
+            if len(frames) < end-start - (1 if end == round(original["duration"]*24) else 0):
+                raise ValueError("视频解码不足当前分段的有效帧数，请检查输入视频。")
+            batches.append(pad_video_frames(frames, total))
+        audio, vocals = _segment_audio(directory, row)
+        prompt = fixed_prompt if fixed_prompt.strip() else brief_text(row)
+        shot = _bfs_shot(plan, row, start, end, batches[0], [], [], prompt, audio)
+        return (*batches, count, total, shot, audio, vocals, prompt,
+                f"TYH3LongVideo/projects/{project_id}/takes/seg_{segment_index:04d}")
+
+
 def math_ceil_samples(frames, sr):
     return (frames*sr+23)//24
 
@@ -867,10 +974,16 @@ def math_ceil_samples(frames, sr):
 NODE_CLASS_MAPPINGS = {
     "TY_H3LVUnified": Unified,
     "TY_ShotPlanner": ShotPlanner,
+    "TY_DualVideoSegmenter": DualVideoSegmenter,
     "TY_H3LVDirectorTask": DirectorTask,
+    "TY_H3LVNativeSkillPrompt": TYH3LVNativeSkillPrompt,
+    "TY_H3LVPromptTask": NativePromptTask,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "TY_H3LVUnified": "TY H3 长视频 · 音频分析与顺序生成",
     "TY_ShotPlanner": "TY Shot Planner",
+    "TY_DualVideoSegmenter": "TY 双视频同步分段",
     "TY_H3LVDirectorTask": "TY H3 长视频 · Qwen 全片导演任务",
+    "TY_H3LVNativeSkillPrompt": "TY Qwen Skill · 原生提示词",
+    "TY_H3LVPromptTask": "TY H3 长视频 · 原生扩写与校验",
 }

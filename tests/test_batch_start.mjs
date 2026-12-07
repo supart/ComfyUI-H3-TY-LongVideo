@@ -9,14 +9,17 @@ const source = (await readFile(new URL("../web/ty-h3lv.js", import.meta.url), "u
   .replace(/^import .*;$/gm, "")
   .replaceAll("import.meta.url", JSON.stringify("http://local/ty-h3lv.js"));
 
-function harness({decision = true, approvalError = false, runError = false, rules = false, shot = false, clipError = false} = {}) {
-  const created = [], posts = [], confirmations = [], timers = [];
+function harness({decision = true, approvalError = false, runError = false, rules = false, shot = false, clipError = false, graphSnapshot = null} = {}) {
+  const created = [], posts = [], confirmations = [], timers = [], clips = [];
   let child;
   const messages = [];
-  class Element {
+  class Element extends EventTarget {
+    currentTime = 0;
+    load() {}
+    removeAttribute(name) { delete this[name]; }
     children = []; dataset = {}; value = ""; isConnected = true;
     classList = {add() {}, remove() {}, toggle() {}};
-    constructor(tag) { this.tagName = tag; created.push(this); }
+    constructor(tag) { super(); this.tagName = tag; created.push(this); }
     append(...items) { this.children.push(...items); }
     replaceChildren(...items) { this.children = items; }
     setAttribute(name, value) { this[name] = value; }
@@ -54,15 +57,17 @@ function harness({decision = true, approvalError = false, runError = false, rule
     window: {}, navigator: {}, createTimeline(canvas, state, select, move, commit, detail, actions, cuts) {
       sandbox.timeline = {state, actions, cuts, select, move};
     }, pcmWavePeaks: () => [],
-    app: {graph: {_nodes: []}, registerExtension() {}, graphToPrompt: async () => ({
+    app: {graph: {_nodes: []}, registerExtension() {}, graphToPrompt: async () => graphSnapshot || ({
       output: {"1": {class_type: shot ? "TY_ShotPlanner" : "TY_H3LVUnified"},
-        "2": {class_type: "VHS_VideoCombine"}},
+        "2": {class_type: "MiniMaxH3ReferenceToVideo", inputs: {"ref_images.ref_image_0": ["1", 5]}},
+        "3": {class_type: "VHS_VideoCombine", inputs: {images: ["2", 0]}}},
       workflow: {nodes: []},
     })},
     testConfirm: async options => {
       confirmations.push(options);
       return typeof decision === "function" ? decision(options) : decision;
     },
+    testClipDialog: async (owner, source, options) => { clips.push({owner, source, options}); },
     api: {clientId: "test", apiURL: value => value, addEventListener() {}, removeEventListener() {},
       fetchApi: async (path, options = {}) => {
         const body = options.body ? JSON.parse(options.body) : null;
@@ -130,10 +135,39 @@ function harness({decision = true, approvalError = false, runError = false, rule
     globalThis.start = startApprovedSequence;
     globalThis.openReviewTest = openReview;
     globalThis.statusTextTest = statusText;
+    globalThis.buildGenerationPayloadTest = buildGenerationPayload;
+    globalThis.showFinalOnVideoNodeTest = showFinalOnVideoNode;
+    openSourceClipDialog = (...args) => testClipDialog(...args);
   `, sandbox);
   sandbox.testMessage = options => messages.push(options);
-  return {sandbox, created, posts, confirmations, timers, owner, plan, director, approval, messages};
+  return {sandbox, created, posts, confirmations, timers, clips, owner, plan, director, approval, messages};
 }
+
+test("paired review approves the cuts without starting any generation or director task", async () => {
+  const h = harness({rules: true, shot: true, graphSnapshot: {workflow: {}, output: {
+    "1": {class_type: "TY_DualVideoSegmenter"}, "9": {class_type: "TY_ShotPlanner"},
+    "2": {class_type: "VHS_VideoCombine", inputs: {images: ["1", 0]}},
+    "3": {class_type: "VHS_VideoCombine", inputs: {images: ["1", 1], filename_prefix: ["1", 8]}},
+  }}});
+  h.owner.comfyClass = "TY_DualVideoSegmenter";
+  h.plan.project_kind = "paired_video_segmenter";
+  h.plan.approved = false;
+  await h.sandbox.openReviewTest(h.owner);
+  assert.equal(typeof h.sandbox.timeline.cuts.split, "function");
+  for (const label of ["保存并开始批量", "截取视频", "仅重新合成", "当前段完成后暂停", "■ 停止后续生成", "复制成片目录"]) {
+    assert.ok(h.created.some(el => el.textContent === label && !el.hidden), label);
+  }
+  await h.created.find(el => el.textContent === "保存并确认").onclick();
+  assert.deepEqual(h.posts.map(p => p.path.split("/").at(-1)), ["approve"]);
+  assert.deepEqual(h.messages, []);
+  assert.equal(h.timers.length, 1);
+  await h.created.find(el => el.textContent === "保存并开始批量").onclick();
+  assert.deepEqual(h.posts.map(p => p.path.split("/").at(-1)), ["approve", "run"]);
+  assert.equal(h.posts[1].body.loader_id, "1");
+  assert.equal(h.posts[1].body.video_id, "3");
+  assert.ok(h.posts[1].body.replace_snapshot);
+  assert.equal(h.created.find(el => el.className?.includes("ty-h3lv-shade")).isConnected, false);
+});
 
 test("shot cuts retain draft settings, use bounds for audio and hide internal prompt controls", async () => {
   const h = harness({rules: true, shot: true});
@@ -192,14 +226,143 @@ test("every new shot batch replaces the frozen graph to resolve the latest exter
   assert.equal(h.posts.at(-1).body.replace_snapshot, true);
 });
 
-test("review retains cut editing without exposing the old project clip flow", async () => {
+test("generation payload prefers the TY filename-prefix output on a multi-VHS branch", async () => {
+  const graphSnapshot = {output: {
+    "1": {class_type: "TY_ShotPlanner", inputs: {}},
+    "2": {class_type: "MiniMaxH3ReferenceToVideo", inputs: {"ref_images.ref_image_0": ["1", 5]}},
+    "3": {class_type: "VHS_VideoCombine", inputs: {images: ["2", 0], filename_prefix: ["1", 4]}},
+    "4": {class_type: "VSRDecode", inputs: {images: ["2", 0]}},
+    "5": {class_type: "VHS_VideoCombine", inputs: {images: ["4", 0], filename_prefix: "selflift"}},
+    "10": {class_type: "TY_H3LVUnified", inputs: {}},
+    "11": {class_type: "MiniMaxH3ReferenceToVideo", inputs: {"ref_images.ref_image_0": ["10", 5]}},
+    "12": {class_type: "VHS_VideoCombine", inputs: {images: ["11", 0]}},
+  }, workflow: {nodes: []}};
+  const h = harness({shot: true, graphSnapshot});
+  const payload = await h.sandbox.buildGenerationPayloadTest(h.owner, h.plan);
+  assert.equal(payload.loader_id, "1");
+  assert.equal(payload.video_id, "3");
+});
+
+test("generation payload rejects missing or ambiguous VHS outputs on the selected branch", async () => {
+  const base = {
+    "1": {class_type: "TY_ShotPlanner", inputs: {}},
+    "2": {class_type: "MiniMaxH3ReferenceToVideo", inputs: {"ref_images.ref_image_0": ["1", 5]}},
+    "3": {class_type: "VHS_VideoCombine", inputs: {images: ["2", 0]}},
+  };
+  const legacy = harness({shot: true, graphSnapshot: {output: base, workflow: {nodes: []}}});
+  assert.equal((await legacy.sandbox.buildGenerationPayloadTest(legacy.owner, legacy.plan)).video_id, "3");
+  const missing = harness({shot: true, graphSnapshot: {output: {"1": base["1"]}, workflow: {nodes: []}}});
+  await assert.rejects(missing.sandbox.buildGenerationPayloadTest(missing.owner, missing.plan), /没有连接到 VHS/);
+  const ambiguous = harness({shot: true, graphSnapshot: {output: {
+    ...base,
+    "3": {class_type: "VHS_VideoCombine", inputs: {images: ["2", 0], filename_prefix: ["1", 4]}},
+    "4": {class_type: "VHS_VideoCombine", inputs: {images: ["2", 0], filename_prefix: ["1", 4]}},
+  }, workflow: {nodes: []}}});
+  await assert.rejects(ambiguous.sandbox.buildGenerationPayloadTest(ambiguous.owner, ambiguous.plan), /连接到多个 VHS/);
+});
+
+test("final preview updates only the VHS node connected to the matching TY project", () => {
+  const h = harness({shot: true});
+  const updates = [];
+  const firstVideo = {id: 3, comfyClass: "VHS_VideoCombine",
+    inputs: [{name: "images", link: 2}, {name: "filename_prefix", link: 5}],
+    updateParameters: preview => updates.push(["3", preview.filename])};
+  const postProcess = {id: 13, comfyClass: "VSRDecode"};
+  const enhancedVideo = {id: 14, comfyClass: "VHS_VideoCombine",
+    inputs: [{name: "images", link: 4}, {name: "filename_prefix", link: null}],
+    updateParameters: preview => updates.push(["14", preview.filename])};
+  const otherVideo = {id: 12, comfyClass: "VHS_VideoCombine", inputs: [],
+    updateParameters: preview => updates.push(["12", preview.filename])};
+  h.owner.properties.ty_h3lv_project = h.plan.id;
+  const firstH3 = {id: 2, comfyClass: "MiniMaxH3ReferenceToVideo"};
+  const otherOwner = {id: 10, comfyClass: "TY_H3LVUnified", properties: {ty_h3lv_project: "other"}};
+  const otherH3 = {id: 11, comfyClass: "MiniMaxH3ReferenceToVideo"};
+  h.sandbox.app.graph._nodes = [h.owner, firstH3, firstVideo, postProcess, enhancedVideo,
+    otherOwner, otherH3, otherVideo];
+  h.sandbox.app.graph.links = {
+    "1": {origin_id: 1, target_id: 2}, "2": {origin_id: 2, target_id: 3},
+    "3": {origin_id: 2, target_id: 13}, "4": {origin_id: 13, target_id: 14},
+    "5": {origin_id: 1, origin_slot: 4, target_id: 3, target_slot: 1},
+    "6": {origin_id: 10, target_id: 11}, "7": {origin_id: 11, target_id: 12},
+  };
+  assert.equal(h.sandbox.showFinalOnVideoNodeTest({filename: "final.mp4"}, h.plan.id), true);
+  assert.deepEqual(updates, [["3", "final.mp4"]]);
+});
+
+test("final preview retains legacy single-VHS workflows without a linked filename prefix", () => {
+  const h = harness({shot: true});
+  const updates = [];
+  const video = {id: 3, comfyClass: "VHS_VideoCombine",
+    inputs: [{name: "filename_prefix", link: null}],
+    updateParameters: preview => updates.push(preview.filename)};
+  h.sandbox.app.graph._nodes = [h.owner, {id: 2, comfyClass: "MiniMaxH3ReferenceToVideo"}, video];
+  h.sandbox.app.graph.links = {
+    "1": {origin_id: 1, target_id: 2}, "2": {origin_id: 2, target_id: 3},
+  };
+  assert.equal(h.sandbox.showFinalOnVideoNodeTest({filename: "legacy.mp4"}, h.plan.id), true);
+  assert.deepEqual(updates, ["legacy.mp4"]);
+});
+
+test("review opens shared clip dialog without saving until confirmation", async () => {
   const h = harness({rules: true, shot: true});
   h.plan.duration = 5;
   await h.sandbox.openReviewTest(h.owner);
   assert.equal(h.sandbox.timeline.actions, null);
   assert.equal(typeof h.sandbox.timeline.cuts.split, "function");
+  const button = h.created.find(item => item.textContent === "截取视频");
+  await button.onclick();
+  assert.equal(h.clips.length, 1);
+  assert.equal(h.clips[0].options.project.id, h.plan.id);
   assert.equal(h.posts.length, 0);
   assert.equal(h.owner.properties.ty_h3lv_project, h.plan.id);
+  const ordinary = harness({rules: true});
+  await ordinary.sandbox.openReviewTest(ordinary.owner);
+  assert.equal(ordinary.created.some(item => item.textContent === "截取视频"), false);
+});
+
+test("internal clip saves draft cuts then selects only the new clip project", async () => {
+  const h = harness({rules: true, shot: true});
+  h.plan.duration = 5;
+  await h.sandbox.openReviewTest(h.owner);
+  h.sandbox.timeline.cuts.split(2);
+  await h.created.find(item => item.textContent === "截取视频").onclick();
+  assert.equal(h.posts.length, 0);
+  await h.clips[0].options.onConfirm({start: 1, end: 3}, () => true);
+  assert.deepEqual(h.posts.map(item => item.path.split("/").at(-1)), ["edit", "approve", "clip"]);
+  assert.equal(h.posts.at(-1).body.revision, h.plan.revision);
+  assert.equal(h.posts.at(-1).body.start_seconds, 1);
+  assert.equal(h.posts.at(-1).body.end_seconds, 3);
+  assert.equal(h.owner.properties.ty_h3lv_project, "d".repeat(32));
+  assert.equal(h.sandbox.timeline.state().plan.id, "d".repeat(32));
+  assert.equal(h.sandbox.timeline.state().plan.approved, false);
+  assert.equal(h.posts.some(item => /\/(run|regenerate)$/.test(item.path)), false);
+});
+
+test("internal clip failure or a closed dialog never changes the selected project", async () => {
+  const h = harness({rules: true, shot: true, clipError: true});
+  await h.sandbox.openReviewTest(h.owner);
+  await h.created.find(item => item.textContent === "截取视频").onclick();
+  const confirm = h.clips[0].options.onConfirm;
+  await confirm({start: 1, end: 3}, () => false);
+  assert.equal(h.posts.length, 0);
+  await assert.rejects(confirm({start: 1, end: 3}, () => true), /截取失败/);
+  assert.equal(h.owner.properties.ty_h3lv_project, h.plan.id);
+  assert.equal(h.sandbox.timeline.state().plan.id, h.plan.id);
+  h.created.find(item => item.id === "ty-h3lv-panel").remove();
+  await confirm({start: 1, end: 3}, () => true);
+  assert.equal(h.posts.length, 1);
+});
+
+test("internal clip is disabled while the project is generating", async () => {
+  const h = harness({rules: true, shot: true});
+  h.plan.run_status = "running";
+  await h.sandbox.openReviewTest(h.owner);
+  const button = h.created.find(item => item.textContent === "截取视频");
+  assert.equal(button.disabled, true);
+  assert.equal(button.dataset.tyH3lvDisabled, "true");
+  await button.onclick();
+  assert.equal(h.clips.length, 0);
+  assert.equal(h.posts.length, 0);
 });
 
 test("shot planner hides director controls and exposes combined save/start action", async () => {
@@ -209,6 +372,17 @@ test("shot planner hides director controls and exposes combined save/start actio
   const director = h.created.find(item => item.className === "ty-h3lv-director");
   assert.equal(run.textContent, "保存并开始批量");
   assert.equal(director.hidden, true);
+});
+
+test("all segment cards are expanded by default", async () => {
+  const h = harness({rules: true, shot: true});
+  h.plan.duration = 15;
+  h.plan.segments = [5, 10, 15].map((end, index) => ({...h.plan.segments[0], index,
+    start: index * 5, end, duration: 5, start_sample: index * 500, end_sample: end * 100}));
+  await h.sandbox.openReviewTest(h.owner);
+  const cards = h.created.filter(item => item.tagName === "details");
+  assert.equal(cards.length, 3);
+  assert.ok(cards.every(card => card.open === true));
 });
 
 test("fresh unapproved draft enables combined approval/start and submits current edited cards", async () => {

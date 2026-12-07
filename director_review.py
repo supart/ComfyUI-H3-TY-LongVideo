@@ -15,8 +15,8 @@ from .core import (LOCK, brief_text, fingerprint, normalize_reference_names,
 
 
 DIRECTOR_QWEN_FIELDS = (
-    "llm_model", "vision_model", "seed", "max_tokens",
-    "think_mode", "reasoning_effort",
+    "backend", "native_contract", "llm_model", "clip_type", "device", "seed",
+    "max_tokens", "think_mode", "mtp", "sampling_mode",
 )
 EXTERNAL_QWEN_FIELDS = (
     "intent", "brief", "entry_state", "exit_state", "next_transition", "timeline",
@@ -49,32 +49,9 @@ def _director_qwen_config(config):
     return {key: copy.deepcopy(normalized[key]) for key in DIRECTOR_QWEN_FIELDS}
 
 
-def _config_from_legacy_source(prompt, source_id, max_tokens):
-    selected = prompt.get(source_id) if isinstance(prompt, dict) else None
-    if not isinstance(selected, dict) or selected.get("class_type") != qwen_adapter.NODE_ID:
-        raise ValueError("旧项目指定的 Qwen 来源节点无效，请重新打开分段审核面板。")
-    inputs = selected.get("inputs", {})
-    if any(not isinstance(inputs.get(field), str) or not inputs[field].strip()
-           for field in ("llm_model", "vision_model")):
-        raise ValueError("旧项目 Qwen 模型必须为明确文件名，暂不支持未解析的模型连线。")
-    config = {
-        "skill": "long_video_director",
-        "duration": 10.0,
-        "llm_model": inputs["llm_model"].strip(),
-        "vision_model": inputs["vision_model"].strip(),
-        "think_mode": False,
-        "reasoning_effort": "medium",
-        "seed": inputs.get("seed", 0),
-        "max_tokens": max_tokens,
-        "video_sample_frames_per_sec": 2,
-        "force_unload_model": True,
-    }
-    return _director_qwen_config(config)
-
-
 def _qwen_config_for_preview(plan, payload, source_id, prompt, max_tokens):
     if source_id:
-        return _config_from_legacy_source(prompt, source_id, max_tokens)
+        raise ValueError(qwen_adapter.MIGRATION_ERROR)
     raw = payload.get("qwen_config")
     if raw is None:
         stored = (plan.get("director_base_qwen_config")
@@ -86,8 +63,7 @@ def _qwen_config_for_preview(plan, payload, source_id, prompt, max_tokens):
             raw = qwen_adapter.default_model_config()
         except qwen_adapter.QwenAdapterUnavailable as exc:
             raise ValueError(
-                "LongVideo 独立 Qwen 分镜运行时或共享模型不可用；"
-                "请运行 install_runtime.py，并检查 ComfyUI/models/LLM/Qwen3.8。"
+                "原生 Qwen 模型不可用，请检查 ComfyUI/models/text_encoders。"
             ) from exc
     merged = dict(raw)
     merged["max_tokens"] = max_tokens
@@ -238,6 +214,9 @@ def _draft(directory):
 
 
 def _approval_current(root, plan):
+    config = plan.get("director_qwen_config") or {}
+    if config.get("backend") != "native" or config.get("native_contract") != qwen_adapter.NATIVE_CONTRACT:
+        return False
     approval = plan.get("director_approval")
     if not isinstance(approval, dict) or not isinstance(plan.get("approved_director"), dict):
         return False
@@ -293,8 +272,6 @@ def director_state(root, project_id, server=None):
             # Status persistence is independent of the content/approval revision.
             plan["director_job"] = stored_job
             write_plan(root, plan)
-    # Runtime discovery can briefly use the Qwen lock. Never hold core.LOCK
-    # while doing so: the worker reports phases by acquiring core.LOCK.
     result = {
         "planning_method": plan.get("planning_method", "rules"),
         "constraints": plan.get("director_constraints", ai_director.DEFAULT_CONSTRAINTS),
@@ -304,8 +281,10 @@ def director_state(root, project_id, server=None):
         "reference_hash_scope": "project_refs_only",
     }
     try:
-        result["qwen_available"] = qwen_adapter.discover_qwen_runtime() is not None
-    except qwen_adapter.QwenAdapterUnavailable as exc:
+        config = plan.get("director_base_qwen_config") or plan.get("qwen_config") or qwen_adapter.QWEN_CONFIG_DEFAULTS
+        qwen_adapter.validate_shared_model_config(config)
+        result["qwen_available"] = True
+    except (qwen_adapter.QwenAdapterUnavailable, ValueError) as exc:
         result["error"] = str(exc)
     if plan.get("planning_method", "rules") == "qwen":
         try:
@@ -369,6 +348,9 @@ def require_director_approval(root, plan, allow_legacy_regeneration=False):
         return
     if plan.get("planning_method") != "qwen":
         raise ValueError("未知的导演规划方式。")
+    config = plan.get("director_qwen_config") or {}
+    if config.get("backend") != "native" or config.get("native_contract") != qwen_adapter.NATIVE_CONTRACT:
+        raise ValueError(qwen_adapter.MIGRATION_ERROR)
     _cut_approval(plan)
     job = _job_status(plan)
     if job and job.get("status") in {"queued", "running", "validating"}:
@@ -486,6 +468,9 @@ def approve_director(root, project_id, payload, server=None):
                     and draft.get("source_fingerprint") != snapshot["source_fingerprint"])):
             raise ValueError("导演草稿已变化或过期，请重新规划并审核。")
         configured = plan.get("director_qwen_config")
+        if not configured or configured.get("backend") != "native":
+            raise ValueError(qwen_adapter.MIGRATION_ERROR)
+        _director_qwen_config(configured)
         if configured and any(draft.get("model_config", {}).get(key) != value
                               for key, value in configured.items()):
             raise ValueError("导演草稿的 Qwen 模型配置已变化，请重新规划并审核。")
@@ -581,6 +566,11 @@ def preview_director(root, project_id, payload, server=None):
     source_id = str(payload.get("qwen_source_id") or "").strip()
     prompt = payload.get("prompt")
     requested_config = payload.get("qwen_config")
+    unload_after_inference = (
+        requested_config.get("unload_after_inference", True)
+        if isinstance(requested_config, dict) else True)
+    if type(unload_after_inference) is not bool:
+        raise ValueError("unload_after_inference 必须是布尔值。")
     requested_tokens = (
         requested_config.get("max_tokens")
         if isinstance(requested_config, dict) else None)
@@ -599,6 +589,7 @@ def preview_director(root, project_id, payload, server=None):
             if type(seed) is not int or not 0 <= seed <= 0xFFFFFFFFFFFFFFFF:
                 raise ValueError("run_seed 必须是非负 64 位整数。")
             config["seed"] = seed
+            config = _director_qwen_config(config)
         candidate = copy.deepcopy(plan)
         constraints = payload.get("constraints", plan.get(
             "director_constraints", ai_director.DEFAULT_CONSTRAINTS))
@@ -630,7 +621,8 @@ def preview_director(root, project_id, payload, server=None):
         "model_message": source["model_message"],
         "model_message_fingerprint": source["model_message_fingerprint"],
         "system_prompt": ai_director.SYSTEM_PROMPT,
-               "skill_policy": "LongVideo storyboard only; no Qwen/H3 skills"}
+        "skill_policy": "LongVideo storyboard only; no Qwen/H3 skills",
+        "unload_after_inference": unload_after_inference}
     return {**content, "preview_fingerprint": ai_director.snapshot_fingerprint(content)}
 
 
@@ -665,24 +657,21 @@ async def queue_director(root, project_id, payload, server, validate_prompt=None
     if payload.get("preview_fingerprint") != preview["preview_fingerprint"]:
         raise ValueError("确认预览缺失或输入已经变化，请重新预览并确认运行。")
     source = preview["input_snapshot"]
-    config = preview["model_config"]
-    source_id = preview["qwen_source_id"]
+    config = qwen_adapter.validate_shared_model_config(preview["model_config"])
     prompt = payload.get("prompt") or {}
     prompt_id, node_id = str(uuid.uuid4()), "director"
     task_inputs = {
-        "project_id": project_id, "model": config["llm_model"],
-        "mmproj": config["vision_model"], "seed": config["seed"],
-        "max_tokens": config["max_tokens"],
+        "project_id": project_id, "clip": ["director_clip", 0],
+        "config_json": json.dumps(config, ensure_ascii=False, sort_keys=True),
+        "unload_after_inference": preview["unload_after_inference"],
         "expected_input_fingerprint": source["input_fingerprint"],
         "director_prompt_id": prompt_id,
     }
-    if not source_id:
-        task_inputs.update(
-            think_mode=config["think_mode"],
-            reasoning_effort=config["reasoning_effort"])
-    if source_id:
-        task_inputs["qwen_source_id"] = source_id
-    queued_prompt = {node_id: {"class_type": "TY_H3LVDirectorTask", "inputs": task_inputs}}
+    queued_prompt = {
+        "director_clip": {"class_type": "CLIPLoader", "inputs": {
+            "clip_name": config["llm_model"], "type": config["clip_type"], "device": config["device"]}},
+        node_id: {"class_type": "TY_H3LVDirectorTask", "inputs": task_inputs},
+    }
     # Prompt validation may await host work. Never hold core.LOCK across it.
     valid = await validate_prompt(prompt_id, queued_prompt, [node_id])
     if not valid[0]:
@@ -699,19 +688,10 @@ async def queue_director(root, project_id, payload, server, validate_prompt=None
         if checked["preview_fingerprint"] != preview["preview_fingerprint"]:
             raise ValueError("提交期间项目输入发生变化，未加入队列。")
         directory = project_path(root, project_id)
-        stored_config = {
-            "llm_model": config["llm_model"],
-            "vision_model": config["vision_model"],
-            "seed": config["seed"],
-        }
-        if not source_id:
-            stored_config.update(
-                max_tokens=config["max_tokens"],
-                think_mode=config["think_mode"],
-                reasoning_effort=config["reasoning_effort"])
+        stored_config = _director_qwen_config(config)
         snapshot = {
             "prompt": copy.deepcopy(prompt), "workflow": copy.deepcopy(payload.get("workflow", {})),
-            "qwen_source_id": source_id, "client_id": str(payload.get("client_id") or ""),
+            "qwen_source_id": "", "client_id": str(payload.get("client_id") or ""),
             "source_fingerprint": source["source_fingerprint"],
             "input_fingerprint": source["input_fingerprint"], "prompt_id": prompt_id,
             "confirmed_preview": preview,
@@ -727,10 +707,7 @@ async def queue_director(root, project_id, payload, server, validate_prompt=None
                                    "source_fingerprint": source["source_fingerprint"],
                                    "run_seed": config["seed"],
                                    "request_id": payload.get("request_id")}
-        if source_id:
-            current["director_qwen_source_id"] = source_id
-        else:
-            current.pop("director_qwen_source_id", None)
+        current.pop("director_qwen_source_id", None)
         current["director_qwen_config"] = copy.deepcopy(stored_config)
         current["director_base_qwen_config"] = copy.deepcopy(preview["base_model_config"])
         write_plan(root, current)

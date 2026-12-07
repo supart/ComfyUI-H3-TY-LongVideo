@@ -12,7 +12,7 @@ async function harness(type = "TY_ShotPlanner", value = "", projectValue = "") {
   const elements = [], callbacks = [], widgetChanges = [];
   let serializedSource = value, serializedProject = projectValue, graphVersions = 0;
   class Element {
-    children = []; listeners = {}; dataset = {}; loads = 0; pauses = 0;
+    children = []; listeners = {}; dataset = {}; loads = 0; pauses = 0; disabled = false;
     videoWidth = 0; videoHeight = 0; currentTime = 0; readyState = 1; paused = true; isConnected = true;
     constructor(tag) { this.tagName = tag; elements.push(this); }
     append(...items) { this.children.push(...items); }
@@ -25,6 +25,7 @@ async function harness(type = "TY_ShotPlanner", value = "", projectValue = "") {
     remove() { this.isConnected = false; }
     querySelectorAll() { return []; }
     click() {
+      if (network.pickFile) return network.pickFile(this);
       this.files = [{name: "新视频.mp4"}];
       this.onchange();
     }
@@ -81,7 +82,8 @@ async function harness(type = "TY_ShotPlanner", value = "", projectValue = "") {
     setSize(size) { this.size = size; }
     setDirtyCanvas() {}
   }
-  const network = {requests: [], forms: [], clipError: false, clipDelay: null};
+  const network = {requests: [], forms: [], uploadOptions: [], uploadDelay: null,
+    uploadError: null, pickFile: null, clipError: false, clipDelay: null};
   const context = {
     console, URL, URLSearchParams, crypto: {randomUUID: () => "unique-upload"},
     FormData: class {values = {}; append(key, value) { this.values[key] = value; }},
@@ -102,10 +104,14 @@ async function harness(type = "TY_ShotPlanner", value = "", projectValue = "") {
       network.requests.push(path);
       if (path === "/upload/image") {
         network.forms.push(options.body.values);
+        network.uploadOptions.push(options);
+        if (network.uploadDelay) await network.uploadDelay;
+        if (network.uploadError) throw network.uploadError;
         return {ok: true, json: async () => ({name: "新视频.mp4",
           subfolder: options.body.values.subfolder || "上传"})};
       }
       if (path.endsWith("/preview")) return {ok: true, json: async () => ({duration: 40, waveform: {original: [0, .8]}})};
+      if (path.endsWith("/analysis")) return {ok: true, json: async () => ({waveform: {original: [0, .8]}})};
       if (network.clipDelay) await network.clipDelay;
       return {ok: !network.clipError, json: async () => network.clipError
         ? {error: "encode failed"} : {source_video: "TYH3LongVideo/clips/new/clip.mp4"}};
@@ -114,14 +120,42 @@ async function harness(type = "TY_ShotPlanner", value = "", projectValue = "") {
   vm.runInNewContext(source, context);
   await extension.beforeRegisterNodeDef(Node, {name: type});
   const node = new Node();
+  if (type === "TY_DualVideoSegmenter") {
+    node.widgets.splice(1, 0, {...node.widgets[0], name: "target_video", options: {values: [""]}});
+    node.widgets.push({name: "segment_index", value: 0});
+  }
   node.onNodeCreated();
   const preview = node.widgets.find(item => item.name === "source_video_preview");
-  return {node, preview, context, callbacks, elements, network, widgetChanges,
+  return {node, preview, context, extension, callbacks, elements, network, widgetChanges,
     get graphVersions() { return graphVersions; },
     get serializedSource() { return serializedSource; }, source: node.widgets[0],
     get serializedProject() { return serializedProject; }, project: node.widgets[1],
     video: elements.find(item => item.tagName === "video")};
 }
+
+test("paired rows upload same-name files independently and retain both previews", async () => {
+  const h = await harness("TY_DualVideoSegmenter");
+  assert.deepEqual(h.node.widgets.slice(0, 5).map(w => w.name), [
+    "source_video", "source_video_upload", "target_video", "target_video_upload", "paired_video_preview"]);
+  for (const field of ["source_video", "target_video"]) {
+    const controls = h.node.widgets.find(w => w.name === field + "_upload");
+    assert.equal(controls.element.children.length, 1);
+    await controls.element.children[0].onclick();
+  }
+  const [original, target] = h.elements.filter(el => el.tagName === "video");
+  assert.equal(target.muted, true);
+  assert.equal(h.elements.filter(el => el.type === "range").length, 1);
+  assert.notEqual(original.src, target.src);
+  assert.match(decodeURIComponent(original.src), /uploads\/source_video/);
+  assert.match(decodeURIComponent(target.src), /uploads\/target_video/);
+  assert.ok(h.network.forms.every(form => form.overwrite === "false"));
+  h.context.setProject(h.node, "previous");
+  h.node.widgets.find(w => w.name === "target_video").setValue("new.mp4", {node: h.node});
+  assert.equal(h.node.properties.ty_h3lv_project, "");
+  assert.match(original.src, /source_video/);
+  assert.match(target.src, /new.mp4/);
+  assert.ok(!h.node.widgets.find(w => w.name === "segment_index").hidden);
+});
 
 test("inline video follows selection and restored widgets without resetting unchanged playback", async () => {
   const h = await harness();
@@ -205,6 +239,83 @@ test("same-name uploads refresh once and removing the preview releases media", a
   assert.equal(typeof h.video.onloadedmetadata, "function");
   assert.equal(typeof h.video.onerror, "function");
   assert.ok(h.callbacks.includes("remove"));
+});
+
+test("pending uploads show feedback, use the upload timeout and preserve disabled controls", async () => {
+  const h = await harness("TY_ShotPlanner", "old.mp4", "old-project");
+  const controls = h.node.widgets.find(item => item.name === "source_video_upload");
+  const [upload, clip] = controls.element.children;
+  clip.disabled = true;
+  let release;
+  h.network.uploadDelay = new Promise(resolve => { release = resolve; });
+  const pending = upload.onclick();
+  await new Promise(setImmediate);
+  assert.equal(upload.textContent, "上传中…");
+  assert.equal(clip.textContent, "上传并截取视频");
+  assert.equal(upload.disabled, true);
+  assert.equal(clip.disabled, true);
+  assert.equal(controls.sourceBusy, true);
+  assert.equal(h.network.uploadOptions[0].timeoutMs, 120000);
+  assert.equal(h.source.value, "old.mp4");
+  await h.context.uploadSourceVideo(h.node);
+  assert.equal(h.network.forms.length, 1);
+  release();
+  await pending;
+  assert.equal(upload.textContent, "上传视频");
+  assert.equal(upload.disabled, false);
+  assert.equal(clip.disabled, true);
+  assert.equal(controls.sourceBusy, false);
+  assert.equal(h.source.value, "上传/新视频.mp4");
+});
+
+test("canceling the file picker restores controls without starting an upload", async () => {
+  const h = await harness("TY_ShotPlanner", "old.mp4", "old-project");
+  const controls = h.node.widgets.find(item => item.name === "source_video_upload");
+  const [upload, clip] = controls.element.children;
+  upload.disabled = true;
+  let picker;
+  h.network.pickFile = input => { picker = input; };
+  const pending = clip.onclick();
+  assert.equal(controls.sourceBusy, true);
+  assert.equal(upload.disabled, true);
+  assert.equal(clip.disabled, true);
+  assert.equal(clip.textContent, "上传并截取视频");
+  picker.oncancel();
+  await pending;
+  assert.equal(controls.sourceBusy, false);
+  assert.equal(upload.disabled, true);
+  assert.equal(clip.disabled, false);
+  assert.equal(clip.textContent, "上传并截取视频");
+  assert.equal(h.network.requests.length, 0);
+  assert.equal(h.source.value, "old.mp4");
+  assert.equal(h.project.value, "old-project");
+});
+
+test("upload failures restore labels and state and allow retry", async () => {
+  const h = await harness("TY_ShotPlanner", "old.mp4", "old-project");
+  const controls = h.node.widgets.find(item => item.name === "source_video_upload");
+  const [upload, clip] = controls.element.children;
+  const errors = [];
+  h.context.messageDialog = async options => { errors.push(options.message); };
+  h.network.uploadError = Object.assign(new Error("Fetch timeout"), {name: "TimeoutError"});
+  await clip.onclick();
+  assert.equal(controls.sourceBusy, false);
+  assert.equal(upload.disabled, false);
+  assert.equal(clip.disabled, false);
+  assert.equal(clip.textContent, "上传并截取视频");
+  assert.match(errors[0], /视频上传超时（120 秒）/);
+  assert.equal(h.source.value, "old.mp4");
+  assert.equal(h.project.value, "old-project");
+  assert.equal(h.network.requests.some(path => path.endsWith("/preview")), false);
+  h.network.uploadError = new Error("Network error");
+  await upload.onclick();
+  assert.equal(errors[1], "视频上传失败：Network error");
+  assert.equal(upload.textContent, "上传视频");
+  assert.equal(upload.disabled, false);
+  h.network.uploadError = null;
+  await upload.onclick();
+  assert.equal(h.source.value, "上传/新视频.mp4");
+  assert.equal(controls.sourceBusy, false);
 });
 
 test("workflow reactivation restores released video and keeps media callbacks across repeated switches", async () => {
@@ -294,6 +405,27 @@ test("legacy widgets use the same change notification fallback", async () => {
   assert.equal(h.widgetChanges[0].oldValue, "old.mp4");
   assert.equal(h.widgetChanges[0].nextValue, "上传/新视频.mp4");
   assert.equal(h.graphVersions, 1);
+});
+
+test("directly queued Shot Planner analysis opens review once for its own prompt", async () => {
+  const h = await harness("TY_ShotPlanner", "old.mp4");
+  const app = h.context.app;
+  const events = {};
+  app.graph = {getNodeById: id => String(id) === "1" ? h.node : null};
+  app.queuePrompt = async () => {};
+  h.context.api.addEventListener = (name, callback) => { events[name] = callback; };
+  h.context.api.queuePrompt = async () => ({prompt_id: "analysis-prompt"});
+  h.context.openReview = async () => h.callbacks.push("review");
+  await h.extension.setup();
+  await h.context.analyzeOnly(h.node);
+
+  const output = {ty_h3lv_project: ["analyzed-project"]};
+  events.executed({detail: {node: "1", prompt_id: "other-prompt", output}});
+  assert.equal(h.serializedProject, "");
+  events.executed({detail: {node: "1", prompt_id: "analysis-prompt", output}});
+  assert.equal(h.serializedProject, "analyzed-project");
+  h.node.onExecuted(output);
+  assert.deepEqual(h.callbacks.filter(item => item === "review"), ["review"]);
 });
 
 test("external analysis button follows execution, project restore, reanalysis and source replacement", async () => {
@@ -411,4 +543,35 @@ test("clip retries retain range, quantize frames, stop playback and submit once"
   assert.equal(button.label, "分析并分段");
   assert.equal(h.network.disposed, true);
   assert.equal(h.network.requests.some(path => path.includes("/prompt")), false);
+});
+
+test("shared project clip uses stored source and analysis without replacing the input widget", async () => {
+  const h = await harness("TY_ShotPlanner", "old.mp4", "old-project");
+  const project = {id: "a".repeat(32), duration: 12, source_video: "source/source.mp4"};
+  let applied = 0, selected;
+  const pending = h.context.openSourceClipDialog(h.node, "", {project,
+    async onConfirm(range, isCurrent) {
+      assert.equal(isCurrent(), true);
+      applied++;
+      selected = {...range};
+      throw new Error("project clip failed");
+    }});
+  await new Promise(setImmediate);
+  const video = h.elements.filter(item => item.tagName === "video").at(-1);
+  const url = new URL(video.src, "http://local");
+  assert.equal(url.searchParams.get("type"), "output");
+  assert.equal(url.searchParams.get("subfolder"), `TYH3LongVideo/projects/${project.id}/source`);
+  assert.equal(h.network.requests.at(-1), `/ty-h3lv/project/${project.id}/analysis`);
+  assert.equal(h.network.timeline.state().clipSelection.end, 12);
+  h.network.timeline.actions.change({start: 2, end: 6});
+  await h.network.timeline.actions.confirm();
+  assert.equal(applied, 1);
+  assert.deepEqual(selected, {start: 2, end: 6});
+  assert.equal(h.network.timeline.state().clipBusy, false);
+  assert.ok(h.elements.some(item => item.textContent?.includes("project clip failed")));
+  h.network.timeline.actions.cancel();
+  await pending;
+  assert.equal(h.serializedSource, "old.mp4");
+  assert.equal(h.serializedProject, "old-project");
+  assert.equal(h.widgetChanges.length, 0);
 });

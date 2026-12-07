@@ -37,6 +37,7 @@ class DirectorReviewTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.plan = sample_plan()
+        self.plan["director_qwen_config"] = review._director_qwen_config({"llm_model": "selected.safetensors", "seed": 7})
         self.plan.update(approved=True, approved_fingerprint=core.fingerprint(self.plan))
         core.write_plan(self.root, self.plan)
         self.pid = self.plan["id"]
@@ -118,7 +119,7 @@ class DirectorReviewTests(unittest.TestCase):
     def draft(self):
         snapshot = review.source_snapshot(self.root, self.plan)
         result = json.loads(response_for([{}, {"content": snapshot["model_message"]}]))
-        draft = review.ai_director.draft_for_storage(snapshot, result)
+        draft = review.ai_director.draft_for_storage(snapshot, result, model_config=self.plan["director_qwen_config"])
         review.director_task._atomic_json(core.state_file(self.directory, "director_draft.json"), draft)
         return draft
 
@@ -132,7 +133,8 @@ class DirectorReviewTests(unittest.TestCase):
         return self.plan
 
     def queue_payload(self):
-        return {"revision": self.plan["revision"], "qwen_source_id": "q2",
+        return {"revision": self.plan["revision"], "qwen_source_id": "",
+                "qwen_config": {"llm_model": "selected.safetensors", "seed": 7},
                 "client_id": "client-a", "workflow": {"nodes": [{"id": 22}]},
                 "prompt": {
                     "q1": {"class_type": "QwenH3PromptLocal", "inputs": {
@@ -146,9 +148,10 @@ class DirectorReviewTests(unittest.TestCase):
     def queue(self, payload=None, validator=None):
         async def valid(prompt_id, prompt, outputs):
             self.assertEqual(outputs, ["director"])
-            self.assertEqual(set(prompt), {"director"})
+            self.assertEqual(set(prompt), {"director", "director_clip"})
+            self.assertEqual(prompt["director"]["inputs"]["clip"], ["director_clip", 0])
             return True, None, outputs, {}
-        with patch.object(review.qwen_adapter, "discover_qwen_runtime", return_value=object()):
+        with patch.object(review.qwen_adapter, "validate_shared_model_config", side_effect=review.qwen_adapter.normalize_qwen_config):
             payload = payload or self.queue_payload()
             if "preview_fingerprint" not in payload:
                 payload = {**payload, "preview_fingerprint": review.preview_director(
@@ -158,7 +161,7 @@ class DirectorReviewTests(unittest.TestCase):
                 validate_prompt=validator or valid))
 
     def preview(self, payload=None):
-        with patch.object(review.qwen_adapter, "discover_qwen_runtime", return_value=object()):
+        with patch.object(review.qwen_adapter, "validate_shared_model_config", side_effect=review.qwen_adapter.normalize_qwen_config):
             return review.preview_director(
                 self.root, self.pid, payload or self.queue_payload(), self.server)
 
@@ -185,8 +188,9 @@ class DirectorReviewTests(unittest.TestCase):
         self.assertEqual(current["director_constraints"], payload["constraints"])
         self.assertEqual(current["director_job"]["prompt_id"], result["prompt_id"])
         inputs = self.server.prompt_queue.puts[0][2]["director"]["inputs"]
+        task_inputs = {key: value for key, value in inputs.items() if key != "clip"}
         status = review.director_task.run_director_task(
-            self.root, adapter_factory=FakeAdapter, **inputs)
+            self.root, adapter_factory=FakeAdapter, **task_inputs)
         self.assertEqual(status["status"], "draft")
         self.assertEqual(status["input_fingerprint"], preview["input_snapshot"]["input_fingerprint"])
 
@@ -197,6 +201,23 @@ class DirectorReviewTests(unittest.TestCase):
                              ("duration", 60), ("think_mode", True)):
             payload["prompt"]["q2"]["inputs"][field] = value
             self.assertEqual(self.preview(payload), initial)
+
+    def test_director_unload_toggle_is_previewed_and_queued_outside_model_config(self):
+        payload = self.queue_payload()
+        payload["qwen_config"]["unload_after_inference"] = False
+        preview = self.preview(payload)
+        self.assertFalse(preview["unload_after_inference"])
+        self.assertNotIn("unload_after_inference", preview["model_config"])
+        self.queue({**payload, "preview_fingerprint": preview["preview_fingerprint"]})
+        inputs = self.server.prompt_queue.puts[0][2]["director"]["inputs"]
+        self.assertFalse(inputs["unload_after_inference"])
+        self.assertNotIn("unload_after_inference", json.loads(inputs["config_json"]))
+
+    def test_director_unload_toggle_rejects_non_boolean(self):
+        payload = self.queue_payload()
+        payload["qwen_config"]["unload_after_inference"] = "false"
+        with self.assertRaisesRegex(ValueError, "必须是布尔值"):
+            self.preview(payload)
 
     def test_start_rejects_changed_revision_or_approval_without_any_writes(self):
         self.configure()
@@ -347,7 +368,8 @@ class DirectorReviewTests(unittest.TestCase):
             self.queue({**self.queue_payload(), "preview_fingerprint": small["preview_fingerprint"]})
         self.queue({**self.queue_payload(), "preview_fingerprint": large["preview_fingerprint"]})
         inputs = self.server.prompt_queue.puts[0][2]["director"]["inputs"]
-        review.director_task.run_director_task(self.root, adapter_factory=FakeAdapter, **inputs)
+        task_inputs = {key: value for key, value in inputs.items() if key != "clip"}
+        review.director_task.run_director_task(self.root, adapter_factory=FakeAdapter, **task_inputs)
         draft = review._draft(self.directory)
         actual = draft["attempts"][0]["messages"][1]["content"]
         self.assertEqual(actual, large["model_message"])
@@ -397,11 +419,11 @@ class DirectorReviewTests(unittest.TestCase):
             payload = self.queue_payload()
             payload["preview_fingerprint"] = self.preview(payload)["preview_fingerprint"]
             if kind == "model":
-                payload["prompt"]["q2"]["inputs"]["llm_model"] = "changed.gguf"
+                payload["qwen_config"]["llm_model"] = "changed.safetensors"
             elif kind == "constraints":
                 payload["constraints"] = "Different staging."
             elif kind == "seed":
-                payload["prompt"]["q2"]["inputs"]["seed"] = 99
+                payload["qwen_config"]["seed"] = 99
             elif kind == "budget":
                 payload["max_tokens"] = 4096
             else:
@@ -415,7 +437,7 @@ class DirectorReviewTests(unittest.TestCase):
         self.assertNotEqual(core.state_file(self.directory, "segments.json").read_bytes(), original)
 
     def test_rules_default_is_usable_without_qwen_or_director_files(self):
-        with patch.object(review.qwen_adapter, "discover_qwen_runtime", return_value=None):
+        with patch.object(review.qwen_adapter, "validate_shared_model_config", side_effect=review.qwen_adapter.QwenAdapterUnavailable("missing")):
             state = review.director_state(self.root, self.pid, self.server)
         self.assertEqual(state["planning_method"], "rules")
         self.assertFalse(state["qwen_available"])
@@ -440,13 +462,13 @@ class DirectorReviewTests(unittest.TestCase):
         lock = TrackingLock()
         observed = []
 
-        def discover():
+        def discover(config):
             self.assertFalse(lock.held)
             observed.append(True)
             return object()
 
         with patch.object(review, "LOCK", lock), \
-             patch.object(review.qwen_adapter, "discover_qwen_runtime", side_effect=discover):
+             patch.object(review.qwen_adapter, "validate_shared_model_config", side_effect=discover):
             state = review.director_state(self.root, self.pid, self.server)
         self.assertTrue(observed)
         self.assertTrue(state["qwen_available"])
@@ -649,24 +671,26 @@ class DirectorReviewTests(unittest.TestCase):
         result = self.queue()
         item = self.server.prompt_queue.puts[0]
         inputs = item[2]["director"]["inputs"]
-        self.assertEqual(inputs["model"], "selected.gguf")
-        self.assertEqual(inputs["qwen_source_id"], "q2")
-        self.assertEqual(inputs["seed"], 7)
+        config = json.loads(inputs["config_json"])
+        self.assertEqual(config["llm_model"], "selected.safetensors")
+        self.assertEqual(config["backend"], "native")
+        self.assertEqual(config["seed"], 7)
         self.assertEqual(item[4], ["director"])
         self.assertEqual(item[3]["client_id"], "client-a")
         self.assertNotIn("h3", item[2])
         self.assertEqual(video_snapshot.read_text(), '{"do_not_replace":true}')
         saved = json.loads(core.state_file(self.directory, "director_queue_snapshot.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["prompt_id"], result["prompt_id"])
-        self.assertEqual(saved["qwen_source_id"], "q2")
-        self.assertEqual(core.read_plan(self.root, self.pid)["director_qwen_source_id"], "q2")
-        self.assertEqual(core.read_plan(self.root, self.pid)["director_qwen_config"], {
-            "llm_model": "selected.gguf", "vision_model": "mmproj.gguf", "seed": 7})
+        self.assertEqual(saved["qwen_source_id"], "")
+        self.assertNotIn("director_qwen_source_id", core.read_plan(self.root, self.pid))
+        self.assertEqual(core.read_plan(self.root, self.pid)["director_qwen_config"], review._director_qwen_config(config))
 
     def test_changed_qwen_config_invalidates_old_approval_even_if_replan_fails(self):
         self.configure()
         self.approve(self.payload(self.draft()))
-        result = self.queue()
+        payload = self.queue_payload()
+        payload["qwen_config"]["llm_model"] = "changed.safetensors"
+        result = self.queue(payload)
         self.plan = core.read_plan(self.root, self.pid)
         self.server.prompt_queue.waiting.clear()
         self.server.prompt_queue.history[result["prompt_id"]] = {"status": {"status_str": "error"}}
@@ -677,8 +701,8 @@ class DirectorReviewTests(unittest.TestCase):
     def test_draft_from_other_model_cannot_be_approved(self):
         self.configure()
         draft = self.draft()
-        self.plan["director_qwen_config"] = {
-            "llm_model": "new.gguf", "vision_model": "mmproj.gguf", "seed": 7}
+        self.plan["director_qwen_config"] = review._director_qwen_config({
+            "llm_model": "new.safetensors", "seed": 7})
         self.save()
         with self.assertRaisesRegex(ValueError, "模型配置"):
             self.approve(self.payload(draft))
@@ -738,14 +762,19 @@ class DirectorReviewTests(unittest.TestCase):
         missing_payload = self.queue_payload()
         missing_payload.pop("qwen_source_id")
         missing_payload.pop("prompt")
-        with patch.object(review.qwen_adapter, "discover_qwen_runtime", return_value=None):
+        missing_payload.pop("qwen_config")
+        self.plan.pop("director_qwen_config")
+        self.save()
+        original = core.state_file(self.directory, "segments.json").read_bytes()
+        missing_payload["revision"] = self.plan["revision"]
+        with patch.object(review.qwen_adapter, "default_model_config", side_effect=review.qwen_adapter.QwenAdapterUnavailable("missing")):
             with self.assertRaisesRegex(ValueError, "不可用"):
                 asyncio.run(review.queue_director(
                     self.root, self.pid, missing_payload, self.server,
                     validate_prompt=lambda *args: None))
         payload = self.queue_payload()
         payload["qwen_source_id"] = "h3"
-        with self.assertRaisesRegex(ValueError, "无效"):
+        with self.assertRaisesRegex(ValueError, "旧 GGUF"):
             self.queue(payload)
 
         async def invalid(*args):
@@ -761,39 +790,41 @@ class DirectorReviewTests(unittest.TestCase):
         payload = self.queue_payload()
         payload.pop("qwen_source_id")
         payload.pop("prompt")
+        payload.pop("qwen_config")
+        self.plan.pop("director_qwen_config")
+        self.save()
         with patch.object(review.qwen_adapter, "default_model_config", return_value={
-            "llm_model": "default.gguf", "vision_model": "mmproj.gguf",
-            "seed": 0, "context_size": 32768, "reasoning_effort": "medium",
+            "llm_model": "default.safetensors",
+            "seed": 0,
             "think_mode": False,
         }):
             preview = review.preview_director(self.root, self.pid, payload, self.server)
             self.assertEqual(preview["qwen_source_id"], "")
-            self.assertEqual(preview["model_config"]["llm_model"], "default.gguf")
+            self.assertEqual(preview["model_config"]["llm_model"], "default.safetensors")
             payload["preview_fingerprint"] = preview["preview_fingerprint"]
             result = self.queue(payload)
         inputs = self.server.prompt_queue.puts[0][2]["director"]["inputs"]
         self.assertEqual(result["prompt_id"], inputs["director_prompt_id"])
         self.assertNotIn("qwen_source_id", inputs)
-        self.assertEqual(inputs["model"], "default.gguf")
+        self.assertEqual(json.loads(inputs["config_json"])["llm_model"], "default.safetensors")
 
     def test_saved_longvideo_base_config_is_used_before_default_model_discovery(self):
         self.configure()
         self.plan["director_base_qwen_config"] = {
-            "llm_model": "saved.gguf", "vision_model": "saved-mm.gguf",
+            "llm_model": "saved.safetensors",
             "seed": 19, "max_tokens": 4096, "think_mode": False,
-            "reasoning_effort": "medium",
         }
         self.save()
         payload = self.queue_payload()
         payload.pop("qwen_source_id")
         payload.pop("prompt")
+        payload.pop("qwen_config")
         with patch.object(
             review.qwen_adapter, "default_model_config",
             side_effect=AssertionError("default discovery should not run"),
         ):
             preview = review.preview_director(self.root, self.pid, payload, self.server)
-        self.assertEqual(preview["model_config"]["llm_model"], "saved.gguf")
-        self.assertEqual(preview["model_config"]["vision_model"], "saved-mm.gguf")
+        self.assertEqual(preview["model_config"]["llm_model"], "saved.safetensors")
         self.assertEqual(preview["model_config"]["seed"], 19)
 
     def test_request_id_makes_duplicate_submit_idempotent_and_rejects_changed_payload(self):
@@ -818,6 +849,33 @@ class DirectorReviewTests(unittest.TestCase):
         ).read_text(encoding="utf-8"))
         self.assertEqual(receipt["response"], first)
 
+    def test_native_generation_options_change_the_confirmed_preview(self):
+        payload = self.queue_payload()
+        before = self.preview(payload)["preview_fingerprint"]
+        for key, value in (("mtp", "off"), ("device", "cpu"), ("think_mode", True),
+                           ("sampling_mode", {"sampling_mode": "off"})):
+            changed = copy.deepcopy(payload)
+            changed["qwen_config"][key] = value
+            with self.subTest(key=key):
+                self.assertNotEqual(self.preview(changed)["preview_fingerprint"], before)
+        payload["qwen_config"]["native_contract"] = 0
+        with self.assertRaisesRegex(ValueError, "契约已变化"):
+            self.preview(payload)
+
+    def test_legacy_project_keeps_history_and_requires_native_review(self):
+        self.plan.update(planning_method="qwen", director_qwen_config={
+            "llm_model": "old.gguf", "vision_model": "mmproj.gguf"})
+        self.plan["segments"][0]["job"] = {"status": "completed", "video": "kept.mp4"}
+        self.save()
+        before = core.state_file(self.directory, "segments.json").read_bytes()
+        with self.assertRaisesRegex(ValueError, "旧 GGUF"):
+            review.require_director_approval(self.root, self.plan, allow_legacy_regeneration=True)
+        with patch.object(review.qwen_adapter, "validate_shared_model_config",
+                          side_effect=ValueError(review.qwen_adapter.MIGRATION_ERROR)):
+            state = review.director_state(self.root, self.pid, self.server)
+        self.assertFalse(state["qwen_available"])
+        self.assertEqual(before, core.state_file(self.directory, "segments.json").read_bytes())
+
     def test_completed_rerun_changes_only_internal_seed_and_requires_a_new_seed(self):
         self.configure()
         first = self.queue()
@@ -837,7 +895,7 @@ class DirectorReviewTests(unittest.TestCase):
         second = self.queue(rerun)
 
         self.assertNotEqual(second["prompt_id"], first["prompt_id"])
-        self.assertEqual(self.server.prompt_queue.puts[1][2]["director"]["inputs"]["seed"], 123)
+        self.assertEqual(json.loads(self.server.prompt_queue.puts[1][2]["director"]["inputs"]["config_json"])["seed"], 123)
         current = core.read_plan(self.root, self.pid)
         self.assertEqual(current["director_base_qwen_config"]["seed"], 7)
         self.assertEqual(current["director_qwen_config"]["seed"], 123)

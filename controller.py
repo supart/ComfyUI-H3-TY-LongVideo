@@ -20,7 +20,8 @@ from .execution_bridge import (apply_execution_contract, bind_execution,
                                execution_output_ids, qwen_config_from_prompt)
 
 TASKS = {}
-SEGMENT_NODE_TYPES = {"TY_H3LVUnified", "TY_ShotPlanner"}
+SHOT_NODE_TYPES = {"TY_ShotPlanner", "TY_DualVideoSegmenter"}
+SEGMENT_NODE_TYPES = SHOT_NODE_TYPES | {"TY_H3LVUnified"}
 
 
 def media_tool(name):
@@ -39,6 +40,7 @@ def media_tool(name):
     candidates.extend([
         plugin_root / "ffmpeg" / "bin" / executable,
         plugin_root / "tools" / "ffmpeg" / executable,
+        plugin_root.parent / "ffmpeg" / "bin" / executable,
         plugin_root.parent / "MiniMax_H3_ComfyUI" / "ffmpeg" / "bin" / executable,
         plugin_root.parent / "MiniMax_H3_ComfyUI" / "ComfyUI" / "tools" / "ffmpeg" / executable,
     ])
@@ -111,7 +113,7 @@ def normalize_output_contract(snapshot):
             and loader_node.get("class_type") in SEGMENT_NODE_TYPES):
         # The plugin owns the project take path; user-edited VHS prefixes may
         # point outside the project and cannot be reconciled safely.
-        inputs["filename_prefix"] = [loader, 4]
+        inputs["filename_prefix"] = [loader, 8 if loader_node["class_type"] == "TY_DualVideoSegmenter" else 4]
         inputs["frame_rate"] = 24
         inputs["save_output"] = True
     snapshot["output_contract_version"] = 2
@@ -570,6 +572,9 @@ async def execute_project(root, project_id, server):
         snapshot.setdefault("compatibility_repairs", []).extend(repaired)
     ensure_video_workflow_metadata(snapshot)
     snapshot_file.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+    native_inference = bool(snapshot.get("qwen_config")) or any(
+        node.get("class_type") in {"TY_H3LVNativeSkillPrompt", "TY_H3LVPromptTask"}
+        for node in snapshot.get("prompt", {}).values())
     try:
         initial_plan = read_plan(root, project_id)
         only_segment = initial_plan.get("run_only_segment")
@@ -613,19 +618,14 @@ async def execute_project(root, project_id, server):
                 prompt = copy.deepcopy(snapshot["prompt"])
                 prompt[snapshot["loader_id"]]["inputs"].update(project_id=project_id, segment_index=index)
                 loader_type = prompt[snapshot["loader_id"]].get("class_type")
-                if loader_type == "TY_ShotPlanner":
+                if loader_type in SHOT_NODE_TYPES:
                     contract = {}
                 else:
                     validate_dual_image_sources(
                         prompt, snapshot["loader_id"], plan, row, directory)
                     apply_segment_references(prompt, plan, row, directory)
-                    if snapshot.get("qwen_config"):
-                        contract = await asyncio.to_thread(
-                            apply_execution_contract, root, snapshot, prompt, plan, row,
-                            allow_legacy_regeneration)
-                    else:
-                        contract = apply_execution_contract(
-                            root, snapshot, prompt, plan, row, allow_legacy_regeneration)
+                    contract = apply_execution_contract(
+                        root, snapshot, prompt, plan, row, allow_legacy_regeneration)
                 if row.get("regeneration_nonce"):
                     prompt, regeneration_seed = refresh_segment_sampling_seed(prompt)
                 else:
@@ -681,7 +681,7 @@ async def execute_project(root, project_id, server):
                     video, folder_paths.get_output_directory(), project_id, index, prompt_id)
                 contract = row["job"].get("director_execution", {})
                 final_prompt = contract.get("final_prompt") or final_prompt_from_history(
-                    history, snapshot.get("prompt_output_id"))
+                    history, contract.get("prompt_output_id") or snapshot.get("prompt_output_id"))
                 if final_prompt:
                     row["job"]["final_prompt"] = final_prompt
                     if contract.get("expander") == "external_qwen":
@@ -719,7 +719,8 @@ async def execute_project(root, project_id, server):
                 row.pop("director_video_stale", None)
                 row.pop("replacement_previous_job", None)
             except Exception as exc:
-                cleanup = release_comfy_resources()
+                cleanup = ({"seconds": 0.0} if native_inference
+                           else release_comfy_resources())
                 row["job"].update(status="failed", error=str(exc))
                 row["job"]["resource_cleanup_seconds"] = cleanup["seconds"]
                 if cleanup.get("error"):
@@ -731,7 +732,8 @@ async def execute_project(root, project_id, server):
                     row["needs_regeneration"] = True
                 write_plan(root, plan)
                 raise
-            cleanup = release_comfy_resources()
+            cleanup = ({"seconds": 0.0} if native_inference
+                       else release_comfy_resources())
             row["job"]["resource_cleanup_seconds"] = cleanup["seconds"]
             if cleanup.get("error"):
                 row["job"]["resource_cleanup_error"] = cleanup["error"]
@@ -791,8 +793,9 @@ async def execute_project(root, project_id, server):
                     write_plan(root, final_plan)
         except Exception:
             pass
-        # Also cover cancellation, validation failures, and final merge errors.
-        release_comfy_resources()
+        # Native CLIP ownership stays with ComfyUI, including cancellation.
+        if not native_inference:
+            release_comfy_resources()
         TASKS.pop(project_id, None)
 
 
@@ -841,6 +844,8 @@ def start(root, project_id, payload, server):
                 raise ValueError("请打开含 H3 分段读取节点或一体化节点的视频工作流。")
             if prompt.get(video, {}).get("class_type") != "VHS_VideoCombine":
                 raise ValueError("请选择此工作流的 VHS Video Combine 输出节点。")
+            if (plan.get("project_kind") == "paired_video_segmenter") != (prompt[loader]["class_type"] == "TY_DualVideoSegmenter"):
+                raise ValueError("双视频项目必须使用对应的双视频同步分段节点。")
             snapshot = normalize_output_contract({"prompt": prompt, "loader_id": loader,
                                                   "video_id": video, "workflow": payload.get("workflow", {}),
                                                   "client_id": str(payload.get("client_id") or "").strip(),
@@ -853,7 +858,7 @@ def start(root, project_id, payload, server):
             for key in ("qwen_id", "h3_id", "prompt_output_id"):
                 if payload.get(key) is not None:
                     snapshot[key] = str(payload[key])
-            if prompt[loader].get("class_type") != "TY_ShotPlanner":
+            if prompt[loader].get("class_type") not in SHOT_NODE_TYPES:
                 bind_execution(snapshot, plan)
             snapshot_file.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
         elif not snapshot_file.is_file():
@@ -863,7 +868,7 @@ def start(root, project_id, payload, server):
             restore_legacy_prompt_rules(snapshot, payload.get("prompt", {}))
             loader_type = snapshot.get("prompt", {}).get(
                 str(snapshot.get("loader_id", "")), {}).get("class_type")
-            if loader_type != "TY_ShotPlanner":
+            if loader_type not in SHOT_NODE_TYPES:
                 bind_execution(snapshot, plan)
             client_id = str(payload.get("client_id") or "").strip()
             if client_id and snapshot.get("client_id") != client_id:

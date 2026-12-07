@@ -33,8 +33,8 @@ def source_clip_bounds(duration, payload):
 
 
 def clip_bounds(plan, payload):
-    if plan.get("project_kind") != "shot_planner":
-        raise ValueError("只有 TY Shot Planner 视频项目支持截取片段。")
+    if plan.get("project_kind") not in {"shot_planner", "paired_video_segmenter"}:
+        raise ValueError("只有视频分段项目支持截取片段。")
     if type(payload.get("revision")) is not int or payload["revision"] != plan["revision"]:
         raise ValueError("项目已变化，请刷新后重新选择截取范围。")
     return source_clip_bounds(plan["duration"], payload)
@@ -157,6 +157,17 @@ def create_clip_project(root, project_id, payload):
         info = probe_video(stored)
         if int(info.get("nb_read_frames") or 0) != last-first:
             raise ValueError("截取视频帧数不足，未创建新项目。")
+        paired = parent["project_kind"] == "paired_video_segmenter"
+        if paired:
+            target = inside(original, original / parent["target_video"])
+            target_clip = directory / "source" / "target.mp4"
+            # The paired loader allows the target to end one frame early.
+            command([ffmpeg, "-v", "error", "-n", "-i", str(target), "-map", "0:v:0", "-an",
+                     "-vf", f"fps=24:round=near,tpad=stop=1:stop_mode=clone,trim=start_frame={first}:end_frame={last},setpts=N/(24*TB)",
+                     "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+                     "-movflags", "+faststart", str(target_clip)])
+            if int(probe_video(target_clip).get("nb_read_frames") or 0) != last-first:
+                raise ValueError("新视角视频截取帧数不足，未创建新项目。")
         for name in library:
             shutil.copy2(inside(original / "refs", original / "refs" / name), directory / "refs" / name)
         shifted = shifted_transcript(transcript, start, end)
@@ -183,7 +194,7 @@ def create_clip_project(root, project_id, payload):
                  ("schema", "analysis_schema", "mode", "max_seconds", "target_seconds", "director",
                   "generation_megapixels", "fixed_prompt", "source_video_input",
                   "reference_default_count", "reference_defaults") if key in parent}
-        child.update(id=new_id, revision=1, created=time.time(), project_kind="shot_planner",
+        child.update(id=new_id, revision=1, created=time.time(), project_kind=parent["project_kind"],
                      planning_method="rules", fps=24, sample_rate=sr, samples=count,
                      duration=count/sr, segments=rows, approved=False, run_status="draft",
                      reference_library=library, sample_coverage_verified=True,
@@ -194,6 +205,9 @@ def create_clip_project(root, project_id, payload):
                                   "end_frame": last, "fps": 24,
                                   "start_seconds": start, "end_seconds": end},
                      warnings=["截取首尾为人工边界，请试听确认；不会自动开始生成。"])
+        if paired:
+            child.update(target_video="source/target.mp4", target_video_input=parent["target_video_input"],
+                         target_video_metadata=probe_source_video(target_clip, require_audio=False))
         decorate(child, regenerate_prompts=False)
         rebuild_speech_timeline(rows, shifted, sr)
         _, analysis = segmentation(audio["vocals.wav"], sr, shifted, child["mode"],

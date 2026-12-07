@@ -1,11 +1,12 @@
 import { app } from "../../scripts/app.js";
+import { restoreNativeSkillWidgets } from "./native_skill_widgets.js";
 import { api } from "../../scripts/api.js";
 import { createTimeline, pcmWavePeaks } from "./timeline.js";
 import { directorNeedsApproval, directorUpdateAction, directorJobText } from "./director_review.js";
 
 const modeLabels = {singing: "唱歌", speaking: "口播", speech_light: "居中演讲"};
 const externalQwenFields = ["brief", "entry_state", "exit_state", "timeline"];
-const ownerNodeTypes = new Set(["TY_H3LVUnified", "TY_ShotPlanner"]);
+const ownerNodeTypes = new Set(["TY_H3LVUnified", "TY_ShotPlanner", "TY_DualVideoSegmenter"]);
 const isOwnerNode = node => ownerNodeTypes.has(node?.comfyClass ?? node?.class_type);
 
 if (!document.querySelector("link[data-ty-h3lv-style]")) {
@@ -171,18 +172,91 @@ function exportDialog({title, note, text, fileName}) {
   });
 }
 
+function connectedVideoOutputIds(prompt, sourceId) {
+  const downstream = new Map();
+  const nodeIds = new Set(Object.keys(prompt || {}));
+  for (const [targetId, node] of Object.entries(prompt || {})) {
+    for (const input of Object.values(node?.inputs || {})) {
+      if (!Array.isArray(input) || input.length !== 2) continue;
+      const originId = String(input[0]);
+      if (!nodeIds.has(originId)) continue;
+      const targets = downstream.get(originId) || [];
+      targets.push(targetId);
+      downstream.set(originId, targets);
+    }
+  }
+  const videos = new Set();
+  const reachable = new Set([String(sourceId)]);
+  const pending = [String(sourceId)];
+  for (let index = 0; index < pending.length; index++) {
+    for (const targetId of downstream.get(pending[index]) || []) {
+      if (prompt[targetId]?.class_type === "VHS_VideoCombine") videos.add(targetId);
+      else if (!reachable.has(targetId)) {
+        reachable.add(targetId);
+        pending.push(targetId);
+      }
+    }
+  }
+  const controllerOutputs = [...videos].filter(videoId => {
+    const prefix = prompt[videoId]?.inputs?.filename_prefix;
+    const slot = prompt[sourceId]?.class_type === "TY_DualVideoSegmenter" ? 8 : 4;
+    return Array.isArray(prefix) && String(prefix[0]) === String(sourceId) && Number(prefix[1]) === slot;
+  });
+  return controllerOutputs.length ? controllerOutputs : [...videos];
+}
+
 async function buildGenerationPayload(owner, plan) {
   const snapshot = await app.graphToPrompt();
-  const loaders = Object.entries(snapshot.output).filter(([, node]) =>
-    ownerNodeTypes.has(node.class_type));
-  const videos = Object.entries(snapshot.output).filter(([, node]) => node.class_type === "VHS_VideoCombine");
-  if (loaders.length !== 1 || videos.length !== 1) {
-    throw new Error("当前工作流需要且只能有一个 TY H3 长视频节点和一个 VHS 输出节点。");
+  const prompt = snapshot.output || {};
+  const loaderId = String(owner?.id ?? "");
+  if (!loaderId || !ownerNodeTypes.has(prompt[loaderId]?.class_type)) {
+    throw new Error("当前选中的 TY H3 长视频节点不在执行图中，请检查节点连接。");
   }
-  return {prompt: snapshot.output, workflow: snapshot.workflow,
-    loader_id: loaders[0][0], video_id: videos[0][0], client_id: api.clientId || "",
-    ...(owner?.comfyClass === "TY_ShotPlanner" ? {replace_snapshot: true} : {}),
+  const videos = connectedVideoOutputIds(prompt, loaderId);
+  if (videos.length !== 1) {
+    throw new Error(videos.length
+      ? "当前 TY H3 长视频节点连接到多个 VHS 输出节点，请确保生成支路只连接一个 VHS 输出。"
+      : "当前 TY H3 长视频节点没有连接到 VHS Video Combine 输出节点。");
+  }
+  return {prompt, workflow: snapshot.workflow,
+    loader_id: loaderId, video_id: videos[0], client_id: api.clientId || "",
+    ...(owner?.comfyClass !== "TY_H3LVUnified" ? {replace_snapshot: true} : {}),
     revision: plan.revision, director_approval_id: plan.director_approval?.id ?? null};
+}
+
+function connectedCanvasVideoNodes(owner) {
+  const nodes = app.graph?._nodes || [];
+  const byId = new Map(nodes.map(node => [String(node.id), node]));
+  const links = app.graph?.links || app.graph?._links || {};
+  const downstream = new Map();
+  const videos = new Set();
+  for (const link of Object.values(links)) {
+    const originId = String(link?.origin_id ?? link?.originId ?? "");
+    const targetId = String(link?.target_id ?? link?.targetId ?? "");
+    if (!byId.has(originId) || !byId.has(targetId)) continue;
+    const targets = downstream.get(originId) || [];
+    targets.push(targetId);
+    downstream.set(originId, targets);
+  }
+  const reachable = new Set([String(owner?.id ?? "")]);
+  const pending = [...reachable];
+  for (let index = 0; index < pending.length; index++) {
+    for (const targetId of downstream.get(pending[index]) || []) {
+      const node = byId.get(targetId);
+      if (node?.comfyClass === "VHS_VideoCombine") videos.add(node);
+      else if (!reachable.has(targetId)) {
+        reachable.add(targetId);
+        pending.push(targetId);
+      }
+    }
+  }
+  const controllerOutputs = [...videos].filter(video => {
+    const input = video.inputs?.find(item => item.name === "filename_prefix");
+    const link = input?.link == null ? null : links[input.link];
+    return String(link?.origin_id ?? link?.originId ?? "") === String(owner?.id ?? "") &&
+      Number(link?.origin_slot ?? link?.originSlot) === (owner?.comfyClass === "TY_DualVideoSegmenter" ? 8 : 4);
+  });
+  return controllerOutputs.length ? controllerOutputs : [...videos];
 }
 
 function ownerWidgetValue(owner, name) {
@@ -191,21 +265,30 @@ function ownerWidgetValue(owner, name) {
 
 function qwenConfigFromOwner(owner) {
   const llmModel = ownerWidgetValue(owner, "llm_model");
-  const visionModel = ownerWidgetValue(owner, "vision_model");
-  if (typeof llmModel !== "string" || !llmModel.trim() ||
-      typeof visionModel !== "string" || !visionModel.trim()) return null;
+  if (typeof llmModel !== "string" || !llmModel.trim()) return null;
+  const seed = Number(ownerWidgetValue(owner, "seed") ?? 0);
   return {
+    backend: "native", native_contract: 1,
     skill: ownerWidgetValue(owner, "skill") || "long_video_director",
     duration: Number(ownerWidgetValue(owner, "duration") ?? 10),
     llm_model: llmModel,
-    vision_model: visionModel,
+    clip_type: ownerWidgetValue(owner, "clip_type") || "stable_diffusion",
+    device: ownerWidgetValue(owner, "device") || "default",
     think_mode: Boolean(ownerWidgetValue(owner, "think_mode")),
-    reasoning_effort: ownerWidgetValue(owner, "reasoning_effort") || "medium",
-    seed: Number(ownerWidgetValue(owner, "seed") ?? 0),
+    unload_after_inference: ownerWidgetValue(owner, "unload_after_inference") ?? true,
+    seed,
     max_tokens: Number(ownerWidgetValue(owner, "max_tokens") ?? 8192),
-    video_sample_frames_per_sec: Number(
-      ownerWidgetValue(owner, "video_sample_frames_per_sec") ?? 2),
-    force_unload_model: ownerWidgetValue(owner, "force_unload_model") !== false,
+    mtp: ownerWidgetValue(owner, "mtp") || "auto",
+    sampling_mode: {
+      sampling_mode: ownerWidgetValue(owner, "sampling") || "on",
+      temperature: Number(ownerWidgetValue(owner, "temperature") ?? 0.7),
+      top_k: Number(ownerWidgetValue(owner, "top_k") ?? 64),
+      top_p: Number(ownerWidgetValue(owner, "top_p") ?? 0.95),
+      min_p: Number(ownerWidgetValue(owner, "min_p") ?? 0.05),
+      repetition_penalty: Number(ownerWidgetValue(owner, "repetition_penalty") ?? 1.05),
+      presence_penalty: Number(ownerWidgetValue(owner, "presence_penalty") ?? 0),
+      seed,
+    },
   };
 }
 
@@ -409,7 +492,7 @@ async function startApprovedSequence(owner, plan, {approval = null, onlySegmentI
       payload.replace_snapshot = true;
     }
     await request(`/ty-h3lv/project/${projectId}/run`, payload);
-    clearVideoNodePreview();
+    clearVideoNodePreview(owner);
     toast("已开始顺序生成", "可在 ComfyUI 任务队列中查看进度；分段审核界面不会自动打开。");
     return true;
   } finally {
@@ -445,10 +528,11 @@ async function analyzeOnly(owner) {
   const snapshot = await app.graphToPrompt();
   const promptNode = snapshot.output?.[String(owner.id)];
   if (!promptNode) throw new Error("没有在执行图中找到 H3 一体化节点。");
-  promptNode.inputs.project_id = "";
+  promptNode.inputs.project_id = promptNode.class_type === "TY_DualVideoSegmenter" ? "@analyze" : "";
   promptNode.inputs.segment_index = 0;
-  await api.queuePrompt(0, analysisSnapshot(snapshot, owner.id), {
+  const queued = await api.queuePrompt(0, analysisSnapshot(snapshot, owner.id), {
     partialExecutionTargets: [String(owner.id)]});
+  owner.tyAnalysisPrompt = queued.prompt_id;
 }
 
 async function reanalyzeProject(owner, {ask = true} = {}) {
@@ -643,7 +727,7 @@ async function openStoryboardDialog(owner) {
     const input = captured.model_input || captured.input_snapshot?.model_input ||
       captured.input_snapshot?.source || {}, config = captured.model_config;
     const modelMessage = storyboardModelMessage(captured);
-    element("p", `模型：${config.llm_model} · 投影：${config.vision_model} · seed ${config.seed} · 输出预算 ${config.max_tokens} · thinking ${config.think_mode ? "开启" : "关闭"} · 推理强度 ${config.reasoning_effort}`, previewBody);
+    element("p", `原生模型：${config.llm_model} · seed ${config.seed} · 输出预算 ${config.max_tokens} · thinking ${config.think_mode ? "开启" : "关闭"} · 推理后卸载 Qwen ${captured.unload_after_inference ? "开启" : "关闭"} · MTP ${config.mtp}`, previewBody);
     for (const row of input.segments) {
       const card = element("section", undefined, previewBody, "ty-h3lv-director-card");
       element("h4", `第 ${row.segment_index + 1} 段 · ${storyboardTimeRange(row, input)} · ${storyboardDuration(row)}`, card);
@@ -835,8 +919,8 @@ function outputPreviewUrl(preview) {
   return api.apiURL(`/view?${query.toString()}`);
 }
 
-function sourceVideoPreviewUrl(plan) {
-  const parts = String(plan?.source_video || "").replaceAll("\\", "/").split("/").filter(Boolean);
+function sourceVideoPreviewUrl(plan, field = "source_video") {
+  const parts = String(plan?.[field] || "").replaceAll("\\", "/").split("/").filter(Boolean);
   const filename = parts.pop();
   if (!plan?.id || !filename || parts.includes("..")) return "";
   return outputPreviewUrl({
@@ -852,7 +936,7 @@ function refreshAnalysisButton(owner) {
   if (!button) return;
   const projectId = owner.properties?.ty_h3lv_project ||
     owner.widgets?.find(item => item.name === "project_id")?.value;
-  button.label = (owner.comfyClass ?? owner.class_type) === "TY_ShotPlanner" && !projectId
+  button.label = ["TY_ShotPlanner", "TY_DualVideoSegmenter"].includes(owner.comfyClass ?? owner.class_type) && !projectId
     ? "分析并分段" : "重新分析并分段";
   owner.setDirtyCanvas?.(true, false);
 }
@@ -878,27 +962,29 @@ function setProject(owner, projectId = "") {
   refreshAnalysisButton(owner);
 }
 
-function applySourceVideo(owner, value) {
-  const widget = owner.widgets?.find(item => item.name === "source_video");
-  if (!widget) throw new Error("没有找到 source_video 控件。");
+function applySourceVideo(owner, value, field = "source_video") {
+  const widget = owner.widgets?.find(item => item.name === field);
+  if (!widget) throw new Error("没有找到视频控件：" + field);
   if (Array.isArray(widget.options?.values) && !widget.options.values.includes(value)) {
     widget.options.values.push(value);
   }
   setProject(owner);
   const changed = setWidgetValue(owner, widget, value);
-  owner.widgets?.find(item => item.name === "source_video_preview")?.refreshSource(!changed);
+  const paired = owner.widgets?.find(item => item.name === "paired_video_preview");
+  if (paired) paired.refreshField(field, !changed);
+  else owner.widgets?.find(item => item.name === field + "_preview")?.refreshSource(!changed);
   owner.setDirtyCanvas?.(true, true);
 }
 
-function addSourceUploadControls(owner) {
+function addSourceUploadControls(owner, field = "source_video", label = "") {
   const row = element("div", undefined, null, "ty-h3lv-source-upload");
-  const controls = owner.addDOMWidget("source_video_upload", "buttons", row, {
+  const controls = owner.addDOMWidget(field + "_upload", "buttons", row, {
     serialize: false, hideOnZoom: false, getMinHeight: () => 40, getMaxHeight: () => 40,
   });
   controls.serialize = false;
   controls.computeSize = width => [width, 40];
-  for (const [label, clip] of [["上传视频", false], ["上传并截取视频", true]]) {
-    actionButton(row, label, () => uploadSourceVideo(owner, {clip}));
+  for (const [caption, clip] of (label ? [["上传" + label, false]] : [["上传视频", false], ["上传并截取视频", true]])) {
+    actionButton(row, caption, () => uploadSourceVideo(owner, {clip, field}));
   }
   for (const name of ["pointerdown", "pointermove", "pointerup", "click", "dblclick"]) {
     row.addEventListener(name, event => event.stopPropagation());
@@ -911,14 +997,68 @@ function addSourceUploadControls(owner) {
   };
 }
 
-function addSourceVideoPreview(owner) {
-  const source = owner.widgets.find(item => item.name === "source_video");
+function pairedPlayer(parent) {
+  const box = element("div", undefined, parent, "ty-h3lv-paired");
+  const videos = ["原视角", "新视角"].map(label => {
+    const col = element("div", undefined, box, "ty-h3lv-angle");
+    element("span", label, col);
+    const v = element("video", undefined, col);
+    v.playsInline = true;
+    v.preload = "metadata";
+    v.setAttribute("aria-label", label + "预览");
+    const error = element("small", label + "无法预览", col);
+    error.hidden = true;
+    v.addEventListener("error", () => { error.hidden = !v.src; });
+    v.addEventListener("loadedmetadata", () => { error.hidden = true; });
+    return v;
+  });
+  const [main, other] = videos;
+  other.muted = true;
+  const bar = element("div", undefined, box, "ty-h3lv-pair-controls");
+  const play = actionButton(bar, "播放", () => main.paused ? main.play() : main.pause());
+  const seek = element("input", undefined, bar);
+  seek.type = "range"; seek.min = 0; seek.step = "any"; seek.value = 0;
+  seek.setAttribute("aria-label", "双视频同步进度");
+  const clock = element("span", "", bar);
+  function update() {
+    const duration = Number.isFinite(main.duration) ? main.duration : 0;
+    play.disabled = seek.disabled = !duration;
+    play.textContent = main.paused ? "播放" : "暂停";
+    seek.max = duration || 1;
+    seek.value = main.currentTime;
+    clock.textContent = main.currentTime.toFixed(2) + " / " + duration.toFixed(2) + " s";
+  }
+  function align(tolerance = 0.025) {
+    if (!other.readyState || !Number.isFinite(other.duration)) return;
+    const t = Math.min(main.currentTime, other.duration);
+    if (Math.abs(other.currentTime - t) > tolerance) other.currentTime = t;
+  }
+  function follow() {
+    align();
+    if (!main.paused && !main.seeking && main.readyState >= 3 && other.paused && !other.ended && other.readyState >= 2) {
+      other.play().catch(() => {});
+    }
+  }
+  seek.oninput = () => { main.currentTime = Number(seek.value); align(0); update(); };
+  for (const name of ["pause", "ended", "waiting", "seeking", "emptied"]) {
+    main.addEventListener(name, () => { other.pause(); align(); update(); });
+  }
+  for (const name of ["playing", "seeked"]) main.addEventListener(name, follow);
+  other.addEventListener("canplay", follow);
+  other.addEventListener("loadedmetadata", () => align(0));
+  main.addEventListener("timeupdate", () => { if (!main.seeking && !other.seeking) align(main.paused ? 0.025 : 0.08); update(); });
+  for (const name of ["loadedmetadata", "durationchange", "play"]) main.addEventListener(name, update);
+  update();
+  return {box, videos};
+}
+
+function addSourceVideoPreview(owner, field = "source_video", label = "源视频") {
   const container = element("div", undefined, null, "ty-h3lv-node-video");
   const video = element("video", undefined, container);
   video.controls = true;
   video.preload = "metadata";
   video.playsInline = true;
-  video.setAttribute("aria-label", "源视频预览");
+  video.setAttribute("aria-label", label + "预览");
   const error = element("div", "视频无法预览，请检查文件或使用浏览器支持的编码。",
     container, "ty-h3lv-node-video-error");
   error.setAttribute("role", "status");
@@ -929,15 +1069,30 @@ function addSourceVideoPreview(owner) {
   }
   const height = (width = owner.size[0]) => container.hidden ? 0 :
     Math.min(300, Math.max(120, (width - 20) / (video.videoWidth / video.videoHeight || 16 / 9))) + 20;
-  const preview = owner.addDOMWidget("source_video_preview", "preview", container, {
+  const preview = owner.addDOMWidget(field + "_preview", "preview", container, {
     serialize: false, hideOnZoom: false,
     getMinHeight: height, getMaxHeight: height,
   });
   preview.serialize = false;
   preview.hidden = true;
   preview.computeSize = width => [width, container.hidden ? -4 : height(width)];
+  bindVideoInput(owner, field, video, preview, url => {
+    video.hidden = false;
+    error.hidden = true;
+    container.hidden = preview.hidden = !url;
+  });
+  video.onloadedmetadata = () => resizeNodeToVisibleWidgets(owner);
+  video.onerror = () => {
+    if (!video.src) return;
+    video.hidden = true;
+    error.hidden = false;
+  };
+}
+
+function bindVideoInput(owner, field, video, preview, onChange) {
+  const source = owner.widgets.find(item => item.name === field);
   let currentUrl = "";
-  preview.refreshSource = (force = false) => {
+  const refresh = (force = false) => {
     const path = String(source.value || "").replaceAll("\\", "/");
     const parts = path.split("/").filter(Boolean);
     const filename = parts.pop();
@@ -948,18 +1103,10 @@ function addSourceVideoPreview(owner) {
     currentUrl = url;
     video.pause();
     video.removeAttribute("src");
-    video.hidden = false;
-    error.hidden = true;
-    container.hidden = preview.hidden = !url;
+    onChange(url);
     if (url) video.src = url + (force ? `&timestamp=${Date.now()}` : "");
     video.load();
     resizeNodeToVisibleWidgets(owner);
-  };
-  video.onloadedmetadata = () => resizeNodeToVisibleWidgets(owner);
-  video.onerror = () => {
-    if (!currentUrl) return;
-    video.hidden = true;
-    error.hidden = false;
   };
   let previousSource = String(source.value || "");
   const oldCallback = source.callback;
@@ -967,14 +1114,14 @@ function addSourceVideoPreview(owner) {
     if (String(source.value || "") !== previousSource) setProject(owner);
     previousSource = String(source.value || "");
     const result = oldCallback?.apply(this, arguments);
-    preview.refreshSource();
+    refresh();
     return result;
   };
   const oldConfigure = owner.onConfigure;
   owner.onConfigure = function () {
     const result = oldConfigure?.apply(this, arguments);
     previousSource = String(source.value || "");
-    preview.refreshSource();
+    refresh();
     refreshAnalysisButton(owner);
     return result;
   };
@@ -982,7 +1129,7 @@ function addSourceVideoPreview(owner) {
   owner.onAdded = function () {
     const result = oldAdded?.apply(this, arguments);
     previousSource = String(source.value || "");
-    preview.refreshSource();
+    refresh();
     refreshAnalysisButton(owner);
     return result;
   };
@@ -994,7 +1141,9 @@ function addSourceVideoPreview(owner) {
     video.load();
     return oldRemove?.apply(this, arguments);
   };
-  preview.refreshSource();
+  if (preview.name !== "paired_video_preview") preview.refreshSource = refresh;
+  refresh();
+  return refresh;
 }
 
 function referenceSlotLimit() {
@@ -1050,14 +1199,18 @@ async function uploadReferenceAsset(projectId, file, index = null) {
   return result;
 }
 
-async function uploadSourceVideo(owner, {clip = false} = {}) {
-  const controls = owner.widgets?.find(item => item.name === "source_video_upload");
+async function uploadSourceVideo(owner, {clip = false, field = "source_video"} = {}) {
+  const controls = owner.widgets?.find(item => item.name === field + "_upload");
   if (controls?.sourceBusy) return;
   const graph = owner.graph;
   const uploadEpoch = controls?.uploadEpoch || 0;
+  const buttons = Array.from(controls?.element.children || [], button => ({
+    button, disabled: button.disabled, text: button.textContent,
+  }));
+  const active = buttons[clip ? 1 : 0];
   if (controls) {
     controls.sourceBusy = true;
-    for (const button of controls.element.children) button.disabled = true;
+    for (const {button} of buttons) button.disabled = true;
   }
   try {
     const file = await new Promise(resolve => {
@@ -1069,27 +1222,43 @@ async function uploadSourceVideo(owner, {clip = false} = {}) {
       input.click();
     });
     if (!file || (controls?.uploadEpoch || 0) !== uploadEpoch) return;
+    if (active) active.button.textContent = "上传中…";
     const form = new FormData();
     form.append("image", file, file.name);
     form.append("type", "input");
-    form.append("overwrite", clip ? "false" : "true");
-    if (clip) form.append("subfolder", `TYH3LongVideo/uploads/${crypto.randomUUID()}`);
-    const response = await api.fetchApi("/upload/image", {method: "POST", body: form});
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(result.error || "视频上传失败。");
+    const unique = clip || owner.comfyClass === "TY_DualVideoSegmenter";
+    form.append("overwrite", unique ? "false" : "true");
+    if (unique) form.append("subfolder", `TYH3LongVideo/uploads/${clip ? "" : field + "/"}${crypto.randomUUID()}`);
+    let response;
+    try {
+      response = await api.fetchApi("/upload/image", {method: "POST", body: form, timeoutMs: 120000});
+    } catch (error) {
+      throw new Error(error?.name === "TimeoutError"
+        ? "视频上传超时（120 秒），请稍后重试。" : `视频上传失败：${error.message || error}`);
+    }
+    if (!response.ok) {
+      const detail = (await response.text()).trim().slice(0, 300);
+      const reason = response.status === 413 ? "文件超过服务器上传大小限制。" : "";
+      throw new Error(`视频上传失败（HTTP ${response.status}，${(file.size / 1048576).toFixed(1)} MiB）。${reason} ${detail}`.trim());
+    }
+    const result = await response.json();
     if (owner.graph !== graph || (controls?.uploadEpoch || 0) !== uploadEpoch) return;
+    if (active) active.button.textContent = active.text;
     const value = [result.subfolder, result.name || file.name].filter(Boolean).join("/");
     if (clip) await openSourceClipDialog(owner, value);
-    else applySourceVideo(owner, value);
+    else applySourceVideo(owner, value, field);
   } finally {
     if (controls) {
       controls.sourceBusy = false;
-      for (const button of controls.element.children) button.disabled = false;
+      for (const {button, disabled, text} of buttons) {
+        button.textContent = text;
+        button.disabled = disabled || button.dataset.tyH3lvDisabled === "true";
+      }
     }
   }
 }
 
-function openSourceClipDialog(owner, source) {
+function openSourceClipDialog(owner, source, {project = null, onConfirm = null} = {}) {
   document.getElementById("ty-h3lv-source-clip")?.closeSourceClip?.();
   const controls = owner.widgets?.find(item => item.name === "source_video_upload");
   const graph = owner.graph;
@@ -1107,7 +1276,8 @@ function openSourceClipDialog(owner, source) {
   video.controls = true; video.preload = "metadata"; video.playsInline = true;
   video.setAttribute("aria-label", "截取源视频预览");
   const parts = source.replaceAll("\\", "/").split("/");
-  video.src = outputPreviewUrl({filename: parts.pop(), subfolder: parts.join("/"), type: "input"});
+  video.src = project ? sourceVideoPreviewUrl(project) :
+    outputPreviewUrl({filename: parts.pop(), subfolder: parts.join("/"), type: "input"});
   const status = element("div", "正在读取原音轨…", panel, "ty-h3lv-source-preview-status");
   status.setAttribute("role", "status");
   const canvas = element("canvas", undefined, panel, "ty-h3lv-timeline");
@@ -1190,12 +1360,16 @@ function openSourceClipDialog(owner, source) {
       busy = true; video.pause(); canvas.drawTimeline?.();
       status.textContent = "正在截取视频…";
       try {
-        const result = await request("/ty-h3lv/source/clip", {
-          source_video: source, start_seconds: selection.start, end_seconds: selection.end,
-        });
-        if (closed || owner.graph !== graph) return;
-        applySourceVideo(owner, result.source_video);
-        close();
+        if (onConfirm) {
+          await onConfirm(selection, () => !closed && owner.graph === graph);
+        } else {
+          const result = await request("/ty-h3lv/source/clip", {
+            source_video: source, start_seconds: selection.start, end_seconds: selection.end,
+          });
+          if (closed || owner.graph !== graph) return;
+          applySourceVideo(owner, result.source_video);
+        }
+        if (!closed) close();
       } catch (error) {
         if (!closed) status.textContent = `截取失败：${error.message}；可保留当前范围重试。`;
       } finally {
@@ -1210,9 +1384,12 @@ function openSourceClipDialog(owner, source) {
     retry.hidden = true;
     status.textContent = "正在读取原音轨…";
     try {
-      const info = await request("/ty-h3lv/source/preview", {source_video: source});
+      const info = project
+        ? {...await request(`/ty-h3lv/project/${encodeURIComponent(project.id)}/analysis`),
+          duration: project.duration}
+        : await request("/ty-h3lv/source/preview", {source_video: source});
       if (closed) return;
-      plan = {...info, id: source, max_seconds: info.duration, segments: [{}]};
+      plan = {...info, id: project?.id || source, max_seconds: info.duration, segments: [{}]};
       selection = {start: 0, end: Math.floor(info.duration*24+1e-7)/24};
       const rows = [{end: {value: info.duration}}];
       createTimeline(canvas, () => ({plan, rows, selected: 0, analysis: info,
@@ -1242,17 +1419,26 @@ function showFinalOnVideoNode(preview, projectId) {
     node.properties?.ty_h3lv_project || node.widgets?.find(item => item.name === "project_id")?.value || ""
   ).trim()).filter(Boolean);
   if (projectId && ownerProjects.length && !ownerProjects.includes(String(projectId))) return false;
-  const videos = nodes.filter(node => node.comfyClass === "VHS_VideoCombine");
-  if (videos.length !== 1 || typeof videos[0].updateParameters !== "function") return false;
+  const matchingOwners = projectId
+    ? owners.filter(node => String(node.properties?.ty_h3lv_project ||
+      node.widgets?.find(item => item.name === "project_id")?.value || "").trim() === String(projectId))
+    : owners;
+  const videos = new Set(matchingOwners.flatMap(connectedCanvasVideoNodes));
+  if (!owners.length) {
+    for (const node of nodes.filter(item => item.comfyClass === "VHS_VideoCombine")) videos.add(node);
+  }
+  if (videos.size !== 1) return false;
+  const videoNode = [...videos][0];
+  if (typeof videoNode.updateParameters !== "function") return false;
   const key = `${preview.subfolder || ""}/${preview.filename}`;
-  if (videos[0].__tyH3lvFinalPreview === key) return true;
-  videos[0].updateParameters(preview, true);
-  videos[0].__tyH3lvFinalPreview = key;
+  if (videoNode.__tyH3lvFinalPreview === key) return true;
+  videoNode.updateParameters(preview, true);
+  videoNode.__tyH3lvFinalPreview = key;
   return true;
 }
 
-function clearVideoNodePreview() {
-  const videos = (app.graph?._nodes || []).filter(node => node.comfyClass === "VHS_VideoCombine");
+function clearVideoNodePreview(owner) {
+  const videos = connectedCanvasVideoNodes(owner);
   if (videos.length !== 1) return false;
   const node = videos[0];
   const preview = node.widgets?.find(widget => widget.name === "videopreview");
@@ -1295,7 +1481,11 @@ function statusText(plan, director, hasDirectorEdits = false) {
 }
 
 async function openReview(owner) {
-  const shotPlanner = owner?.comfyClass === "TY_ShotPlanner";
+  const paired = owner?.comfyClass === "TY_DualVideoSegmenter";
+  const shotPlanner = paired || owner?.comfyClass === "TY_ShotPlanner";
+  const pairedId = paired && (owner.properties?.ty_h3lv_project ||
+    owner.widgets?.find(w => w.name === "project_id")?.value);
+  if (paired && !pairedId) throw new Error("请先为当前两段视频点击「分析并分段」。");
   let plan = null;
   let analysis = null;
   let director = null;
@@ -1315,6 +1505,7 @@ async function openReview(owner) {
   let pendingPreviewTime = 0;
   let previewProject = "";
   let sourceVideo = null;
+  let targetVideo = null;
   const previous = document.getElementById("ty-h3lv-panel");
   previous?.querySelector(".ty-h3lv-source-preview video")?.pause?.();
   previous?.querySelector("canvas")?.disposeTimeline?.();
@@ -1325,8 +1516,9 @@ async function openReview(owner) {
   shade.tyH3lvRefreshDirector = () => load({preserveEdits: true});
   shade.setAttribute("role", "dialog");
   shade.setAttribute("aria-modal", "true");
-  shade.setAttribute("aria-label", shotPlanner ? "TY Shot Planner 视频切分审核" : "TY H3 长视频分段审核");
+  shade.setAttribute("aria-label", paired ? "双视频同步分段审核" : shotPlanner ? "TY Shot Planner 视频切分审核" : "TY H3 长视频分段审核");
   const closeReview = () => {
+    document.getElementById("ty-h3lv-source-clip")?.closeSourceClip?.();
     globalThis.cancelAnimationFrame?.(previewAnimation);
     previewAnimation = 0;
     sourceVideo?.pause?.();
@@ -1336,7 +1528,7 @@ async function openReview(owner) {
   const panel = element("div", undefined, shade, "ty-h3lv-panel");
   const header = element("header", undefined, panel, "ty-h3lv-header");
   const titleRow = element("div", undefined, header, "ty-h3lv-title-row");
-  element("h2", shotPlanner ? "TY Shot Planner · 视频切分审核" : "TY H3 长视频 · 音频切分审核", titleRow);
+  element("h2", paired ? "TY 双视频同步分段 · 切点审核" : shotPlanner ? "TY Shot Planner · 视频切分审核" : "TY H3 长视频 · 音频切分审核", titleRow);
   actionButton(titleRow, "关闭", async () => {
     if ((dirty || directorDirty || configDirty) && !await confirmDialog({
       title: "关闭并放弃未保存修改？",
@@ -1348,8 +1540,10 @@ async function openReview(owner) {
   const projectRow = element("div", undefined, header, "ty-h3lv-project-row");
   const selectLabel = element("label", "分析项目", projectRow);
   const select = element("select", undefined, selectLabel);
-  const projects = (await request("/ty-h3lv/projects")).filter(project => shotPlanner
-    ? project.project_kind === "shot_planner" : project.project_kind !== "shot_planner");
+  const projects = (await request("/ty-h3lv/projects")).filter(project => paired
+    ? project.project_kind === "paired_video_segmenter" && project.id === pairedId
+    : shotPlanner ? project.project_kind === "shot_planner"
+    : !["shot_planner", "paired_video_segmenter"].includes(project.project_kind));
   for (const project of projects) {
     const mode = modeLabels[project.mode] || "唱歌";
     const origin = project.clip_origin;
@@ -1364,6 +1558,7 @@ async function openReview(owner) {
   const defaultSelect = element("select", undefined, defaultRow);
   defaultSelect.onchange = () => { if (plan) markDirty(); };
   const librarySection = element("section", undefined, header, "ty-h3lv-reference-library");
+  librarySection.hidden = paired;
   const libraryHeader = element("div", undefined, librarySection, "ty-h3lv-reference-header");
   element("span", "图像素材库", libraryHeader, "ty-h3lv-audio-label");
   element("span", "上传顺序自动编号，数量不限", libraryHeader, "ty-h3lv-help");
@@ -1471,7 +1666,7 @@ async function openReview(owner) {
       item.value = String(count);
     }
     defaultSelect.value = current === null || current === undefined ? "all" : String(current);
-    defaultRow.hidden = dualImageOutputMode() || available === 0;
+    defaultRow.hidden = paired || dualImageOutputMode() || available === 0;
   }
 
   function defaultReferenceText() {
@@ -1488,7 +1683,7 @@ async function openReview(owner) {
   const controls = element("div", undefined, header, "ty-h3lv-actions");
   const content = element("main", undefined, panel, "ty-h3lv-content");
   const overview = element("section", undefined, content, "ty-h3lv-overview");
-  element("p", shotPlanner
+  element("p", paired ? "两路视频共用以下切点。确认切点后可批量生成，也可在画布按段号读取。" : shotPlanner
     ? "点击波形定位后可切割；选中切点可右键或按 Del 删除并合并。手动分段最长 15 秒，提示词统一使用工作流外部 fixed_prompt。绿色按钮保存并开始串行批量。"
     : "先看整曲切点和风险，再逐段试听。调整完成后保存并确认；在生成工作流中点击绿色按钮启动完整循环。",
     overview, "ty-h3lv-help");
@@ -1497,7 +1692,10 @@ async function openReview(owner) {
     ? element("section", undefined, overview, "ty-h3lv-source-preview") : null;
   const sourcePreviewStatus = sourcePreview
     ? element("div", "源视频预览加载中…", sourcePreview, "ty-h3lv-source-preview-status") : null;
-  if (sourcePreview) {
+  if (paired) {
+    owner.widgets?.find(w => w.name === "paired_video_preview")?.pause?.();
+    [sourceVideo, targetVideo] = pairedPlayer(sourcePreview).videos;
+  } else if (sourcePreview) {
     sourceVideo = element("video", undefined, sourcePreview);
     sourceVideo.controls = true;
     sourceVideo.preload = "metadata";
@@ -1590,6 +1788,15 @@ async function openReview(owner) {
   function syncSourceVideo(positionAtSegment = false) {
     if (!sourceVideo || !plan) return false;
     const url = sourceVideoPreviewUrl(plan);
+    if (targetVideo) {
+      const targetUrl = sourceVideoPreviewUrl(plan, "target_video");
+      if (targetVideo.dataset.previewUrl !== targetUrl) {
+        targetVideo.dataset.previewUrl = targetUrl;
+        if (targetUrl) targetVideo.src = targetUrl;
+        else targetVideo.removeAttribute("src");
+        targetVideo.load();
+      }
+    }
     if (!url) {
       sourceVideo.removeAttribute?.("src");
       sourceVideo.load?.();
@@ -1698,8 +1905,9 @@ async function openReview(owner) {
         : "当前分镜有未保存编辑；点击生成可自动保存，刷新草稿可放弃修改。") :
       busy || submitting ? "当前项目正在生成、合成或提交，请先等待结束。" :
       pending ? "导演任务已提交，请等待完成，不能重复排队。" :
-      director?.qwen_available === false ? "LongVideo 独立 Qwen 分镜运行时或共享模型不可用。" : "";
+      director?.qwen_available === false ? "原生 Qwen 模型不可用，请检查 text_encoders 中的模型和原生文本生成节点。" : "";
     disable(queueDirectorButton, Boolean(reason));
+    if (clipVideoButton) disable(clipVideoButton, !plan || busy || submitting);
     queueDirectorButton.title = reason || "预览全部分段文案，再确认文本规划任务。";
     directorJobStatus.textContent = directorJobText(director?.job) +
       (reason ? `\n${reason}` : "");
@@ -2043,6 +2251,7 @@ async function openReview(owner) {
     segmentsBody.replaceChildren(); rows = []; details = []; directorRows = [];
     plan.segments.forEach(row => {
       const card = element("details", undefined, segmentsBody, "ty-h3lv-card");
+      card.open = true;
       const summary = element("summary", undefined, card);
       const main = element("span", undefined, summary, "ty-h3lv-summary-main");
       element("strong", `第 ${row.index+1} 段`, main);
@@ -2099,6 +2308,7 @@ async function openReview(owner) {
       note.placeholder = "本段素材说明，例如：图1是人物，图2是场景。编号要和下面的参考图顺序一致。";
       note.oninput = markDirty;
       const referenceBlock = element("div", undefined, inner, "ty-h3lv-references");
+      note.hidden = referenceBlock.hidden = paired;
       const referenceHeader = element("div", undefined, referenceBlock, "ty-h3lv-reference-header");
       element("span", "本段参考图", referenceHeader, "ty-h3lv-audio-label");
       const dualMode = dualImageOutputMode();
@@ -2492,7 +2702,7 @@ async function openReview(owner) {
     }
     const loadedProject = select.value, epoch = editEpoch;
     const [latestPlan, latestAnalysis, latestDirector] = await Promise.all([
-      request(endpoint()), request(endpoint("/analysis")), request(endpoint("/director")),
+      request(endpoint()), request(endpoint("/analysis")), paired ? null : request(endpoint("/director")),
     ]);
     if (loadedProject !== select.value || (preserveEdits &&
         (epoch !== editEpoch || dirty || directorDirty || configDirty))) {
@@ -2543,7 +2753,7 @@ async function openReview(owner) {
   actionButton(controls, "保存并确认", async () => {
     if (!await confirmDialog({
       title: "保存并确认分段？",
-      message: methodSelect.value === "qwen"
+      message: paired ? "两路视频将使用相同切点，此操作只确认分段。" : methodSelect.value === "qwen"
         ? "请确认已经试听并检查所有切点。当前切分、规划设置和导演卡片修改都会保存；保存后可直接生成视频。"
         : "请确认已经试听并检查所有切点。保存后，这个项目将允许批量生成。",
       confirmText: "保存并确认",
@@ -2554,6 +2764,38 @@ async function openReview(owner) {
   actionButton(controls, "重新分析分段", async () => {
     await reanalyzeProject(owner);
   });
+  const clipVideoButton = shotPlanner ? actionButton(controls, "截取视频", async () => {
+    if (!plan || ["running", "pausing", "stopping", "merging"].includes(plan.run_status)) {
+      throw new Error("请等待当前生成或合成结束后再截取视频。");
+    }
+    const projectId = plan.id;
+    sourceVideo?.pause?.();
+    selectedAudio.pause?.();
+    await openSourceClipDialog(owner, "", {project: plan,
+      async onConfirm(range, isCurrent) {
+        const current = () => isCurrent() && shade.isConnected && select.value === projectId;
+        if (!current()) return;
+        if (["running", "pausing", "stopping", "merging"].includes(plan.run_status)) {
+          throw new Error("请等待当前生成或合成结束后再截取视频。");
+        }
+        if (dirty || directorDirty || configDirty) await saveCurrentReview();
+        if (!current()) return;
+        const child = await request(`/ty-h3lv/project/${encodeURIComponent(projectId)}/clip`, {
+          revision: plan.revision, start_seconds: range.start, end_seconds: range.end,
+        });
+        if (!current()) return;
+        const option = element("option",
+          `${new Date(child.created*1000).toLocaleString()} · ${modeLabels[child.mode] || child.mode} · `+
+          `${child.duration.toFixed(2)}s · ${child.segments.length}段 · 截取 `+
+          `${child.clip_origin.start_seconds.toFixed(3)}—${child.clip_origin.end_seconds.toFixed(3)}s · ${child.id.slice(0,8)}`,
+          select);
+        option.value = child.id;
+        select.value = child.id;
+        selected = 0;
+        await load();
+      },
+    });
+  }) : null;
   const queueDirectorButton = actionButton(controls, "Qwen 全片分镜设计", queueDirector, "primary");
   queueDirectorButton.hidden = shotPlanner;
   const runButton = actionButton(controls, "▶ 批量生成", () => runGeneration(), "run");
@@ -2644,7 +2886,7 @@ async function openReview(owner) {
     if (!plan || checkingStatus) return;
     checkingStatus = true;
     try {
-      if (plan.approved) {
+      if (!paired && plan.approved) {
         const checkedProject = select.value;
         const latestDirector = await request(endpoint("/director"));
         if (!shade.isConnected || checkedProject !== select.value) return;
@@ -2688,6 +2930,14 @@ app.registerExtension({
   async setup() {
     if (!app.__tyH3lvFinalListenerInstalled) {
       app.__tyH3lvFinalListenerInstalled = true;
+      api.addEventListener("executed", ({detail}) => {
+        const id = detail.output?.ty_h3lv_project?.[0];
+        if (!id) return;
+        const node = app.graph?.getNodeById(detail.display_node ?? detail.node);
+        if (isOwnerNode(node) && node.tyAnalysisPrompt === detail.prompt_id) {
+          node.onExecuted(detail.output);
+        }
+      });
       api.addEventListener("ty-h3lv-final", event => {
         const data = event.detail || {};
         showFinalOnVideoNode(data.preview, data.project_id);
@@ -2715,7 +2965,7 @@ app.registerExtension({
     app.queuePrompt = async function (number, batchCount = 1, options = {}) {
       const nodes = app.graph?._nodes || [];
       const unified = nodes.filter(isOwnerNode);
-      if (unified.length === 1) {
+      if (unified.length === 1 && unified[0].comfyClass !== "TY_DualVideoSegmenter") {
         const node = unified[0];
         const requestedTargets = Array.isArray(options) ? options :
           (options?.queueNodeIds ?? options?.partialExecutionTargets);
@@ -2753,8 +3003,15 @@ app.registerExtension({
     };
   },
   async beforeRegisterNodeDef(nodeType, nodeData) {
-    if (!ownerNodeTypes.has(nodeData.name)) return;
-    const shotPlanner = nodeData.name === "TY_ShotPlanner";
+    if (nodeData.name === "TY_H3LVNativeSkillPrompt") {
+      const configure = nodeType.prototype.configure;
+      nodeType.prototype.configure = function(info, ...rest) {
+        return configure.call(this, restoreNativeSkillWidgets(info), ...rest);
+      };
+    }
+    const paired = nodeData.name === "TY_DualVideoSegmenter";
+    if (!paired && !ownerNodeTypes.has(nodeData.name)) return;
+    const shotPlanner = paired || nodeData.name === "TY_ShotPlanner";
     const oldCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {
       const result = oldCreated?.apply(this, arguments);
@@ -2765,21 +3022,31 @@ app.registerExtension({
         skill: "LongVideo 规划模式",
         duration: "Qwen 默认分段时长",
         llm_model: "Qwen 语言模型",
-        vision_model: "Qwen 多模态投影",
+        clip_type: "原生加载类型",
+        device: "模型加载设备",
         think_mode: "Qwen 思考模式",
-        reasoning_effort: "Qwen 推理强度",
+        unload_after_inference: "Qwen 推理后卸载（默认开启）",
         seed: "Qwen seed",
         max_tokens: "Qwen 输出预算",
-        video_sample_frames_per_sec: "参考视频采样帧/秒",
-        force_unload_model: "Qwen 完成后释放模型",
+        mtp: "原生 MTP 加速",
+        sampling: "文本采样",
+        temperature: "采样温度",
+        top_k: "Top K", top_p: "Top P", min_p: "Min P",
+        repetition_penalty: "重复惩罚", presence_penalty: "出现惩罚",
         asr_python: "语音识别 Python 覆盖（可选）",
         asr_model: "语音识别模型覆盖（可选）",
         asr_device: "语音识别设备",
       };
       for (const item of this.widgets || []) {
         if (directorLabels[item.name]) item.label = directorLabels[item.name];
+        if (paired) {
+          const labels = {max_seconds: "最大段长（秒）", target_seconds: "目标段长（秒）",
+            generation_megapixels: "生成尺寸（百万像素）", segment_index: "读取段号（从 0 开始）",
+            fixed_prompt: "分段提示词（可选）"};
+          if (labels[item.name]) item.label = labels[item.name];
+        }
       }
-      for (const name of ["director_mode", "project_id", "segment_index"]) {
+      for (const name of (paired ? ["project_id"] : ["director_mode", "project_id", "segment_index"])) {
         const internal = this.widgets?.find(item => item.name === name);
         setWidgetHidden(internal, true);
       }
@@ -2792,6 +3059,33 @@ app.registerExtension({
           () => openDirectorRules(this).catch(error => messageDialog({
             title: "无法打开运镜规则", message: error.message, tone: "error"})));
         rulesWidget.serialize = false;
+      } else if (paired) {
+        const fields = ["source_video", "target_video"];
+        for (const [field, label] of [["source_video", "原视角视频"], ["target_video", "新视角视频"]]) {
+          const source = this.widgets.find(w => w.name === field);
+          source.label = label;
+          addSourceUploadControls(this, field, label);
+          const upload = this.widgets.pop();
+          this.widgets.splice(this.widgets.indexOf(source) + 1, 0, upload);
+        }
+        const {box, videos} = pairedPlayer(null);
+        for (const event of ["pointerdown", "pointermove", "pointerup", "click", "dblclick"]) {
+          box.addEventListener(event, e => e.stopPropagation());
+        }
+        const height = () => box.hidden ? 0 : Math.min(300, Math.max(160, this.size[0] * .55));
+        const preview = this.addDOMWidget("paired_video_preview", "preview", box, {
+          serialize: false, hideOnZoom: false, getMinHeight: height, getMaxHeight: height,
+        });
+        preview.serialize = false;
+        preview.computeSize = w => [w, box.hidden ? -4 : height()];
+        preview.pause = () => videos.forEach(v => v.pause());
+        const refresh = fields.map((field, i) => bindVideoInput(this, field, videos[i], preview, () => {
+          preview.pause();
+          box.hidden = preview.hidden = !this.widgets.some(w => fields.includes(w.name) && w.value);
+        }));
+        preview.refreshField = (field, force) => refresh[fields.indexOf(field)](force);
+        this.widgets.splice(this.widgets.indexOf(preview), 1);
+        this.widgets.splice(this.widgets.findIndex(w => w.name === "target_video_upload") + 1, 0, preview);
       } else {
         addSourceUploadControls(this);
         addSourceVideoPreview(this);
@@ -2820,6 +3114,8 @@ app.registerExtension({
       oldExecuted?.apply(this, arguments);
       if (message?.ty_h3lv_project?.[0]) {
         const projectId = message.ty_h3lv_project[0];
+        delete this.tyAnalysisPrompt;
+        if (this.properties?.ty_h3lv_project === projectId) return;
         setProject(this, projectId);
         setTimeout(() => openReview(this).catch(error => messageDialog({
           title: "无法打开分段审核", message: error.message, tone: "error"})), 0);

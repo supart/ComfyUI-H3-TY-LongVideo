@@ -1,5 +1,13 @@
 {
   "schema": 2,
+  "native_qwen": {
+    "backend": "native", "native_contract": 1,
+    "skill": "long_video_director", "duration": 10.0,
+    "llm_model": "qwen3.8_27b_w4a8.safetensors", "clip_type": "stable_diffusion", "device": "default",
+    "think_mode": false, "seed": 0, "max_tokens": 8192, "mtp": "auto",
+    "sampling_mode": {"sampling_mode": "on", "temperature": 0.7, "top_k": 64,
+      "top_p": 0.95, "min_p": 0.05, "repetition_penalty": 1.05, "presence_penalty": 0.0, "seed": 0}
+  },
   "singing": {
     "allowed_framings": [
       "close-up",

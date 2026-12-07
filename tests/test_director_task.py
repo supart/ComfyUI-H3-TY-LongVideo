@@ -47,7 +47,7 @@ class FakeAdapter:
     def __init__(self, config, hook=None, response=None):
         self.config, self.hook, self.response = config, hook, response
         self.calls = []
-        self.model, self.mmproj = config["llm_model"], config["vision_model"]
+        self.model = config["llm_model"]
         self.context_size = 32768
         self.seed, self.reasoning_effort = config["seed"], "low"
         self.last_usage, self.last_metadata = {}, {}
@@ -94,8 +94,10 @@ class DirectorTaskTests(unittest.TestCase):
         return result
 
     def run_task(self, **kwargs):
+        config = {"llm_model": "selected.safetensors"}
+        config.update({key: kwargs.pop(key) for key in task.qwen_adapter.QWEN_CONFIG_FIELDS if key in kwargs})
         return task.run_director_task(
-            self.root, self.plan["id"], "selected.gguf", "selected-mmproj.gguf",
+            self.root, self.plan["id"], config,
             adapter_factory=kwargs.pop("adapter_factory", self.factory), **kwargs)
 
     def old_draft(self):
@@ -180,8 +182,8 @@ class DirectorTaskTests(unittest.TestCase):
         self.assertFalse(status["approved"])
         self.assertEqual(status["draft_id"], draft["id"])
         self.assertEqual(status["segment_count"], len(self.plan["segments"]))
-        self.assertEqual(self.factory_calls[0], {
-            "llm_model": "selected.gguf", "vision_model": "selected-mmproj.gguf", "seed": 321})
+        self.assertEqual(self.factory_calls[0], task.qwen_adapter.normalize_qwen_config({
+            "llm_model": "selected.safetensors", "seed": 321, "max_tokens": 4096}))
         self.assertEqual(self.adapters[0].calls[0]["max_tokens"], 4096)
         self.assertFalse(self.adapters[0].calls[0]["enable_thinking"])
         self.assertEqual(len(draft["input_snapshot"]["source"]["segments"]), 3)
@@ -190,8 +192,8 @@ class DirectorTaskTests(unittest.TestCase):
         self.assertEqual(set(draft["input_snapshot"]["local_source_hashes"]),
                          {"transcript", "analysis"})
         runtime = draft["runtime_metadata"]
-        self.assertEqual(runtime["model"], "selected.gguf")
-        self.assertEqual(runtime["context_size"], 32768)
+        self.assertEqual(runtime["model_config"]["llm_model"], "selected.safetensors")
+        self.assertEqual(runtime["model_config"]["backend"], "native")
         self.assertEqual(runtime["calls"][0]["usage"]["total_tokens"], 300)
         self.assertEqual(runtime["calls"][0]["metadata"]["input_tokens"], 100)
         self.assertGreaterEqual(runtime["calls"][0]["elapsed_seconds"], 0)
@@ -317,10 +319,10 @@ class DirectorTaskTests(unittest.TestCase):
 
     def test_unavailable_qwen_does_not_overwrite_old_draft(self):
         old = self.old_draft()
-        with patch.object(task.qwen_adapter.QwenAdapter, "from_registered",
+        with patch.object(task.qwen_adapter.QwenAdapter, "create",
                           side_effect=task.qwen_adapter.QwenAdapterUnavailable("not registered")):
             with self.assertRaisesRegex(task.qwen_adapter.QwenAdapterUnavailable, "not registered"):
-                task.run_director_task(self.root, self.plan["id"], "a.gguf", "mmproj.gguf")
+                task.run_director_task(self.root, self.plan["id"], {"llm_model": "a.safetensors"}, clip=object())
         self.assertEqual(self.draft_path.read_bytes(), old)
 
     def test_invalid_json_never_retries_or_overwrites_old_draft(self):
@@ -438,39 +440,29 @@ class DirectorTaskTests(unittest.TestCase):
             "102": {"class_type": "QwenH3PromptLocal",
                     "inputs": {"llm_model": "other.gguf", "vision_model": "other-mmproj.gguf"}},
         }})
-        result = task.run_director_task(
-            self.root, self.plan["id"], qwen_source_id="101", adapter_factory=self.factory)
+        result = self.run_task()
         self.assertEqual(result["status"], "draft")
-        self.assertEqual(self.factory_calls[0]["llm_model"], "chosen.gguf")
-        self.assertEqual(self.factory_calls[0]["qwen_source_id"], "101")
-        with self.assertRaisesRegex(ValueError, "不一致"):
-            task.run_director_task(self.root, self.plan["id"], "wrong.gguf", "",
-                                   qwen_source_id="101", adapter_factory=self.factory)
-        with self.assertRaisesRegex(ValueError, "不在"):
-            task.run_director_task(self.root, self.plan["id"], qwen_source_id="missing",
-                                   adapter_factory=self.factory)
-        with self.assertRaisesRegex(ValueError, "明确指定"):
-            task.run_director_task(self.root, self.plan["id"], adapter_factory=self.factory)
+        self.assertEqual(self.factory_calls[0]["llm_model"], "selected.safetensors")
+        with self.assertRaisesRegex(ValueError, "旧 GGUF"):
+            self.run_task(llm_model="chosen.gguf")
+        with self.assertRaisesRegex(ValueError, "明确"):
+            task.run_director_task(self.root, self.plan["id"], {}, adapter_factory=self.factory)
         self.assertEqual(len(self.factory_calls), 1)
 
     def test_changed_qwen_source_or_linked_model_is_rejected(self):
-        snapshot = {"prompt": {"101": {"class_type": "QwenH3PromptLocal", "inputs": {
-            "llm_model": "chosen.gguf", "vision_model": "chosen-mmproj.gguf"}}}}
-        self.write_json("queue_snapshot.json", snapshot)
+        snapshot = {"qwen_config": {"llm_model": "selected.safetensors"}}
+        self.write_json("director_queue_snapshot.json", snapshot)
         old = self.old_draft()
         def edit():
-            snapshot["prompt"]["101"]["inputs"]["llm_model"] = "changed.gguf"
-            self.write_json("queue_snapshot.json", snapshot)
-        with self.assertRaisesRegex(ValueError, "Qwen 来源配置"):
-            task.run_director_task(
-                self.root, self.plan["id"], qwen_source_id="101",
-                adapter_factory=lambda config: self.factory(config, hook=edit))
+            snapshot["qwen_config"]["llm_model"] = "changed.safetensors"
+            self.write_json("director_queue_snapshot.json", snapshot)
+        with self.assertRaisesRegex(ValueError, "快照不同"):
+            self.run_task(adapter_factory=lambda config: self.factory(config, hook=edit))
         self.assertEqual(self.draft_path.read_bytes(), old)
-        snapshot["prompt"]["101"]["inputs"]["llm_model"] = ["connected-node", 0]
-        self.write_json("queue_snapshot.json", snapshot)
-        with self.assertRaisesRegex(ValueError, "未解析连线"):
-            task.run_director_task(self.root, self.plan["id"], qwen_source_id="101",
-                                   adapter_factory=self.factory)
+        snapshot["qwen_config"]["llm_model"] = ["connected-node", 0]
+        self.write_json("director_queue_snapshot.json", snapshot)
+        with self.assertRaisesRegex(ValueError, "明确"):
+            self.run_task()
         self.assertEqual(len(self.factory_calls), 1)
 
     def test_node_is_text_only_and_reports_traceable_status(self):
@@ -479,16 +471,29 @@ class DirectorTaskTests(unittest.TestCase):
         self.assertEqual(cls.RETURN_TYPES, ("STRING",))
         self.assertTrue(cls.OUTPUT_NODE)
         self.assertEqual(set(cls.INPUT_TYPES()["required"]),
-                         {"project_id", "model", "mmproj", "seed", "max_tokens"})
+                         {"clip", "project_id", "config_json"})
+        self.assertTrue(cls.INPUT_TYPES()["optional"]["unload_after_inference"][1]["default"])
         status = {"project_id": self.plan["id"], "status": "draft", "draft_id": "trace-id"}
         with patch.object(nodes, "data_root", return_value=self.root), \
              patch.object(task, "run_director_task", return_value=status) as run:
-            result = cls().plan(self.plan["id"], "chosen.gguf", "projector.gguf", 42, 4096, "101")
+            result = cls().plan("fake-clip", self.plan["id"], '{"llm_model":"chosen.safetensors"}',
+                               unload_after_inference=False)
         self.assertEqual(json.loads(result["result"][0]), status)
         self.assertEqual(result["ui"]["text"], [result["result"][0]])
-        run.assert_called_once_with(self.root, self.plan["id"], "chosen.gguf",
-                                        "projector.gguf", 42, 4096, "101",
-                                        expected_input_fingerprint="", director_prompt_id="")
+        run.assert_called_once_with(self.root, self.plan["id"], '{"llm_model":"chosen.safetensors"}', clip="fake-clip",
+                                    unload_after_inference=False,
+                                    expected_input_fingerprint="", director_prompt_id="")
+
+    def test_director_unloads_only_its_clip_after_inference(self):
+        clip = types.SimpleNamespace(patcher=object())
+        unloads = []
+        management = types.SimpleNamespace(
+            unload_model_and_clones=lambda model, **kwargs: unloads.append((model, kwargs)))
+        comfy = types.ModuleType("comfy")
+        comfy.__path__ = []
+        with patch.dict(sys.modules, {"comfy": comfy, "comfy.model_management": management}):
+            self.run_task(clip=clip, unload_after_inference=True)
+        self.assertEqual(unloads, [(clip.patcher, {"unload_additional_models": False})])
 
 
 if __name__ == "__main__":

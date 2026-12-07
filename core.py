@@ -500,7 +500,7 @@ def frames_for(seconds, edit_frames):
 
 
 def segment_seconds_limit(plan):
-    return 15 if plan.get("project_kind") == "shot_planner" else float(plan["max_seconds"])
+    return 15 if plan.get("project_kind") in {"shot_planner", "paired_video_segmenter"} else float(plan["max_seconds"])
 
 
 def preview_bounds(plan, index, start=None, end=None, boundary=False):
@@ -1754,7 +1754,7 @@ def edit_shot_plan(plan, submitted, directory, reference_default_count, referenc
 
 def edit_plan(plan, submitted, directory=None, reference_default_count=UNSET,
               reference_defaults=UNSET):
-    if plan.get("project_kind") == "shot_planner":
+    if plan.get("project_kind") in {"shot_planner", "paired_video_segmenter"}:
         return edit_shot_plan(plan, submitted, directory, reference_default_count, reference_defaults)
     active_status = plan.get("run_status")
     editing_while_running = active_status in {"running", "pausing", "stopping", "merging"}

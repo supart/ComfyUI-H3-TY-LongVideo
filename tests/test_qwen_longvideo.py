@@ -1,175 +1,120 @@
-"""LongVideo-owned Qwen controls and multimodal path tests."""
-
+"""Native H3 generation preserves contracts and repairs at most once."""
 import importlib
 from pathlib import Path
-import tempfile
+import sys
 import types
 import unittest
 from unittest.mock import patch
 
-from test_plugin import nodes
+ROOT = Path(__file__).resolve().parents[1]
+package = types.ModuleType("h3lv_native_engine_test")
+package.__path__ = [str(ROOT)]
+sys.modules.setdefault(package.__name__, package)
+engine = importlib.import_module(package.__name__ + ".qwen_h3_engine")
 
-
-adapter = importlib.import_module("h3lv_test.qwen_adapter")
-engine = importlib.import_module("h3lv_test.qwen_h3_engine")
-
-
-class Lock:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_args):
-        return False
-
-
-class FakeServer:
-    def __init__(self, responses):
-        self.responses = iter(responses)
-        self.calls = []
-        self.requests = []
-
-    def _request(self, method, path, payload=None, timeout=None):
-        self.requests.append((method, path, payload, timeout))
-        if path == "/apply-template":
-            return {"prompt": "formatted"}
-        if path == "/tokenize":
-            return {"tokens": [1, 2, 3]}
-        if path == "/props":
-            return {"default_generation_settings": {"n_ctx": 32768}}
-        raise AssertionError(path)
-
-    def chat(self, messages, **kwargs):
-        self.calls.append((messages, kwargs))
-        return next(self.responses), {"total_tokens": 1}
-
-
-class FakeManager:
-    def __init__(self, server):
-        self.server = server
-        self.releases = 0
-
-    def acquire(self, model, mmproj, context_size):
-        return self.server, False
-
-    def release(self):
-        self.releases += 1
+VALID = ("integrated_multimodal_description:\n[Shot 1] 保持已批准的连续姿态。\n"
+         "overall_soundscape: 由提供的音频驱动表演。\nnon_diegetic_music: 无")
+IMAGE_VALID = VALID.replace("保持已批准", "首帧与 <Picture 1> 对齐，保持已批准")
 
 
 class QwenLongVideoTests(unittest.TestCase):
-    def test_node_exposes_longvideo_model_controls_in_appended_order(self):
-        required = nodes.Unified.INPUT_TYPES()["required"]
-        names = list(required)
-        appended = [
-            "skill", "duration", "llm_model", "vision_model", "think_mode",
-            "reasoning_effort", "seed", "max_tokens",
-            "video_sample_frames_per_sec", "force_unload_model",
-        ]
-        self.assertEqual(names[-len(appended):], appended)
-        self.assertEqual(
-            required["llm_model"][1]["default"],
-            "Qwen3.8-27B-UD-Q4_K_M.gguf",
-        )
-        self.assertEqual(required["vision_model"][1]["default"], "mmproj-F16.gguf")
+    def run_engine(self, responses, **kwargs):
+        model = engine.QwenH3Engine({}, clip=object())
+        with patch.object(engine.qwen_adapter, "native_generate", side_effect=[(r, "思考") for r in responses]) as generate:
+            result = model.generate("已批准的连续姿态", duration=10, **kwargs)
+        return result, model, generate
 
-    def test_config_rejects_skill_and_truncated_or_unsafe_model_names(self):
-        base = {
-            "llm_model": "Qwen3.8-27B-UD-Q4_K_M.gguf",
-            "vision_model": "mmproj-F16.gguf",
-        }
-        with self.assertRaises(adapter.QwenAdapterConfigurationError):
-            adapter.normalize_qwen_config({**base, "skill": "h3-prompt-writing"})
-        for field, value in (
-            ("llm_model", "Qwen3.8-27B-UD-Q4_K_"),
-            ("llm_model", "Qwen3.8-27B-UD-Q4_K_M.gguf"),
-            ("vision_model", "../mmproj-F16.gguf"),
-        ):
-            config = dict(base)
-            config[field] = value
-            if value == base[field]:
-                with tempfile.TemporaryDirectory() as directory:
-                    config[field] = str(Path(directory) / value)
-                    with self.assertRaises(adapter.QwenAdapterConfigurationError):
-                        adapter.normalize_qwen_config(config)
-            else:
-                with self.assertRaises(adapter.QwenAdapterConfigurationError):
-                    adapter.normalize_qwen_config(config)
+    def test_valid_result_is_single_native_call(self):
+        result, model, generate = self.run_engine([VALID])
+        self.assertEqual(result, VALID)
+        self.assertEqual(generate.call_count, 1)
+        self.assertEqual(model.last_metadata["backend"], "native")
+        self.assertFalse(model.last_metadata["repaired"])
 
-    def test_mode_recognition_is_local_and_does_not_route_skills(self):
-        self.assertEqual(engine._detect_mode(0, 0), "t2va")
-        self.assertEqual(engine._detect_mode(3, 0), "ref2va")
-        self.assertIsNone(engine._detect_mode(1, 0))
-        self.assertIsNone(engine._detect_mode(2, 0))
-        self.assertEqual(engine._parse_mode_selection("i2va", 1), "i2va")
-        self.assertEqual(engine._parse_mode_selection("unknown", 1), "ref2va")
-        self.assertIn("图像输入模式", engine._mode_router_messages("request", 1)[0]["content"])
+    def test_invalid_result_repaired_once_with_original_and_error(self):
+        result, model, generate = self.run_engine(["invalid", VALID])
+        self.assertEqual(result, VALID)
+        self.assertTrue(model.last_metadata["repaired"])
+        repair_prompt = generate.call_args_list[1].args[1]
+        self.assertIn("已批准的连续姿态", repair_prompt)
+        self.assertIn("invalid", repair_prompt)
+        self.assertIn("简体中文", repair_prompt)
 
-    def test_internal_output_is_chinese_but_h3_tokens_and_authored_dialogue_are_unchanged(self):
-        prompt = "[Shot 1] 连续镜头\nAt 00:00.000–00:01.000\n台词：<d>[Chinese]原文 Qwen</d>\n素材说明：原始内容"
-        instruction = engine._h3_output_instruction("ref2va", 2, 0, prompt)
-        self.assertIn("简体中文", instruction)
-        self.assertIn("subject_definitions:", instruction)
-        self.assertIn("<d>[Chinese]原文 Qwen</d>", instruction)
+    def test_second_invalid_result_blocks_h3(self):
+        with self.assertRaisesRegex(RuntimeError, "校验失败"):
+            self.run_engine(["bad", "still bad"])
+
+    def test_valid_external_draft_does_not_generate_again(self):
+        result, _model, generate = self.run_engine([], draft=VALID, mode="t2va")
+        self.assertEqual(result, VALID)
+        generate.assert_not_called()
+
+    def test_bad_external_draft_is_repaired_once(self):
+        result, _model, generate = self.run_engine([VALID], draft="bad", mode="t2va")
+        self.assertEqual(result, VALID)
+        self.assertEqual(generate.call_count, 1)
+
+    def test_repair_with_no_camera_movement_passes_speaking_audit(self):
+        fixed = VALID.replace("保持已批准的连续姿态", "镜头固定，无推镜、拉镜、变焦或平移")
+        result, model, generate = self.run_engine(
+            [fixed], draft="English draft requiring repair", mode="t2va", performance_mode="speaking")
+        self.assertEqual(result, fixed)
+        self.assertTrue(model.last_metadata["repaired"])
+        self.assertEqual(generate.call_count, 1)
+
+    def test_one_image_uses_short_route_then_preserves_reference_tensor(self):
+        image = types.SimpleNamespace(shape=(1, 8, 8, 3))
+        result, _model, generate = self.run_engine(["i2va", IMAGE_VALID], images=[image])
+        self.assertEqual(result, IMAGE_VALID)
+        route = generate.call_args_list[0].args[2]
+        self.assertEqual(route["max_tokens"], 64)
+        self.assertFalse(route["think_mode"])
+        self.assertEqual(route["sampling_mode"]["sampling_mode"], "off")
+        self.assertIs(generate.call_args_list[1].kwargs["images"]["image0"], image)
+
+    def test_positive_motion_is_repaired_before_h3(self):
+        waving = VALID.replace("保持已批准的连续姿态", "挥手")
+        result, _model, generate = self.run_engine([waving, VALID], performance_mode="speaking")
+        self.assertEqual(result, VALID)
+        self.assertIn("未批准动作", generate.call_args_list[1].args[1])
+
+    def test_approved_motion_is_allowed(self):
+        waving = VALID.replace("保持已批准的连续姿态", "挥手")
+        _result, _model, generate = self.run_engine([waving], performance_mode="speaking", approved_motion="挥手")
+        self.assertEqual(generate.call_count, 1)
+
+    def test_interruption_propagates_before_generation(self):
+        with patch.object(engine, "_check_interrupted", side_effect=InterruptedError("stop")):
+            with self.assertRaises(InterruptedError):
+                self.run_engine([])
+
+    def test_timeline_and_no_dialogue_validators_remain(self):
+        prompt = "[Shot 1] 连续镜头\nAt 00:00.000–00:01.000\n素材说明：参考图"
+        self.assertIn("时间锚点", "".join(engine._validate_h3_output(VALID, prompt, "t2va", 0, 0)))
+        dialogue = VALID + "\n<d>[Chinese]未经批准的对白</d>"
+        self.assertTrue(engine._validate_h3_output(dialogue, "request", "t2va", 0, 0))
         self.assertNotIn("素材说明", engine._timeline_contract(prompt))
-        english = ("integrated_multimodal_description:\n[Shot 1] At 00:00.000–00:01.000 "
-                   "(S1) speaks <d>[Chinese]原文 Qwen</d>\n"
-                   "overall_soundscape: Audio\nnon_diegetic_music: N/A")
-        self.assertIn("台词以外的自然语言描述必须使用简体中文。",
-                      engine._validate_h3_output(english, prompt, "t2va", 0, 0))
-        chinese = english.replace("(S1) speaks", "(S1) 保持居中，自然讲述")
-        self.assertEqual(engine._validate_h3_output(chinese, prompt, "t2va", 0, 0), [])
 
-    def test_direct_engine_uses_thinking_sampling_and_repairs_empty_output(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            model = root / "model.gguf"
-            projector = root / "mmproj.gguf"
-            model.write_bytes(b"model")
-            projector.write_bytes(b"projector")
-            valid_repair = (
-                "integrated_multimodal_description:\n"
-                "[Shot 1] 首帧与 <Picture 1> 对齐，人物保持已批准的连续姿态。\n"
-                "overall_soundscape: 由提供的音频驱动表演。\n"
-                "non_diegetic_music: 无"
-            )
-            server = FakeServer(["i2va", "", valid_repair])
-            manager = FakeManager(server)
-            released = []
-            module = types.SimpleNamespace(
-                MODEL_DIR=root,
-                _resolve_model=lambda name: root / name,
-                _release_node_resources=lambda: released.append(True),
-            )
-            binding = types.SimpleNamespace(
-                module=module, inference_lock=Lock(), server_manager=manager)
-            config = {
-                "skill": "long_video_director",
-                "llm_model": model.name,
-                "vision_model": projector.name,
-                "think_mode": True,
-                "reasoning_effort": "xhigh",
-                "seed": 123,
-                "max_tokens": 1024,
-                "video_sample_frames_per_sec": 2,
-                "force_unload_model": True,
-            }
-            fake_image = types.SimpleNamespace(shape=(1, 8, 8, 3))
-            with patch.object(engine.qwen_adapter, "discover_qwen_runtime",
-                              return_value=binding), \
-                 patch.object(engine, "image_content",
-                              return_value={"type": "image_url"}):
-                result = engine.QwenH3Engine(config).generate(
-                    "Approved segment direction",
-                    images=[fake_image], videos=[], duration=11.25)
-            self.assertEqual(result, valid_repair)
-            self.assertEqual(len(server.calls), 3)
-            self.assertFalse(server.calls[0][1]["think_mode"])
-            self.assertEqual(server.calls[0][1]["max_tokens"], 16)
-            self.assertTrue(server.calls[1][1]["think_mode"])
-            self.assertEqual(server.calls[1][1]["reasoning_effort"], "xhigh")
-            self.assertEqual(server.calls[1][1]["seed"], 123)
-            self.assertTrue(server.calls[2][1]["think_mode"])
-            self.assertEqual(manager.releases, 0)
-            self.assertEqual(len(released), 1)
+    def test_speaking_and_singing_have_separate_performance_rules(self):
+        speaking = engine._long_video_system_prompt("speaking")
+        speech_light = engine._long_video_system_prompt("speech_light")
+        singing = engine._long_video_system_prompt("singing")
+        self.assertIn("数字人口播模式", speaking)
+        self.assertIn("固定机位", speech_light)
+        self.assertIn("唱歌/MV模式", singing)
+        self.assertNotIn("固定机位", singing)
+        self.assertIn("获批的轻微动作", speaking)
+        self.assertIn("只执行已批准的镜头运动", singing)
+
+    def test_video_is_native_tensor_not_contact_sheet(self):
+        video = types.SimpleNamespace(shape=(240, 8, 8, 3))
+        valid = ("subject_definitions: <Video 1> 为源视频。\nsummary: 连续表演。\n"
+                 "retention_analysis: 保留动作。\ndetailed_description: [Shot 1] 保持原有主体。\n"
+                 "overall_soundscape: 参考音频。\nnon_diegetic_music: 无")
+        _result, _model, generate = self.run_engine([valid], videos=[video])
+        self.assertIs(generate.call_args.kwargs["videos"]["video0"], video)
+        self.assertIn("10.000 秒", generate.call_args.args[1])
+        self.assertNotIn("拼图", generate.call_args.args[1])
 
 
 if __name__ == "__main__":
